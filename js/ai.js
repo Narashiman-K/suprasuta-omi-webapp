@@ -46,4 +46,12 @@ export async function generate(cfg, prompt, { json = false, audio = [] } = {}) {
   }
   throw new Error('Unknown AI');
 }
+/** Groq Whisper large-v3: fast, free tier, many languages; no speaker labels. */
+export async function groqTranscribe(mp3Blob) {
+  const key = await loadKey('groq'); if (!key) throw new Error('No Groq key saved.');
+  const f = new FormData(); f.append('file', mp3Blob, 'clip.mp3'); f.append('model', 'whisper-large-v3'); f.append('response_format', 'verbose_json');
+  const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: f });
+  if (!r.ok) throw new Error(hide(`Groq error ${r.status}: ${(await r.text()).slice(0, 200)}`));
+  return r.json();
+}
 export const parseJson = t => JSON.parse(t.trim().replace(/^```(?:json)?|```$/gm, ''));

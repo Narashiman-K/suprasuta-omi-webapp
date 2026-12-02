@@ -4,7 +4,7 @@ import { OggOpusWriter, readOggPackets } from './ogg.js';
 import { decodeOpus, decodeFile, removeSilence, toOriginal, mp3, blobToB64, SR } from './audio.js';
 import * as store from './store.js';
 import { saveKey, hasKey, hide } from './keys.js';
-import { PROVIDERS, listModels, generate, parseJson } from './ai.js';
+import { PROVIDERS, listModels, generate, parseJson, groqTranscribe } from './ai.js';
 import * as mom from './mom.js';
 
 const $ = s => document.querySelector(s);
@@ -129,7 +129,17 @@ async function transcribe(r) {
   if (!speech.length) return say('No speech in this recording.');
   const CH = 8 * 60 * SR, clips = [];
   for (let o = 0; o < speech.length; o += CH) clips.push({ off: o / SR, b64: await blobToB64(mp3(speech.subarray(o, o + CH))) });
-  const segs = [];
+  const segs = [], useGemini = cfg.transcriber !== 'groq' && await hasKey('gemini'), useGroq = !useGemini && await hasKey('groq');
+  if (!useGemini && !useGroq) throw new Error('Transcription needs an AI that can listen to audio. Local Ollama models only read text (they are used for the minutes). Open "Connect to AI" and save a free Gemini key (gives speaker labels) or a free Groq key (fast, no speaker labels).');
+  if (useGroq) {
+    for (let i = 0; i < clips.length; i++) {
+      showOv('tr', 'Transcribing with Groq Whisper', `Part ${i + 1} of ${clips.length} · audio goes only to Groq`, Math.round(i * 100 / clips.length));
+      const j = await groqTranscribe(mp3(speech.subarray(clips[i].off * SR, clips[i].off * SR + CH)));
+      for (const s of j.segments || []) { const t0 = clips[i].off + s.start, t1 = clips[i].off + s.end;
+        segs.push({ t0, t1, o0: toOriginal(t0, map), o1: toOriginal(t1, map), label: 'Speaker 1', lang: j.language || '', text: s.text.trim(), roman: s.text.trim(), engine: 'Groq (whisper-large-v3)' }); }
+    }
+    r.transcript = segs; r.status = 'transcribed'; await store.put('recs', r); return;
+  }
   for (let i = 0; i < clips.length; i += 3) {
     showOv('tr', 'Transcribing', `Part ${i + 1} of ${clips.length} · audio goes only to Gemini`, Math.round(i * 100 / clips.length));
     const part = clips.slice(i, i + 3), { text, used } = await generate(cfg, TPROMPT, { json: true, audio: part.map(c => ({ mime: 'audio/mp3', b64: c.b64 })) });
@@ -225,9 +235,13 @@ async function drawAI(msg = '') {
       <div class="row">${id === 'ollama' ? `<input id="olUrl" value="${esc(cfg.ollamaUrl)}" size="24">` : `<input type="password" id="k_${id}" placeholder="${has ? '•••••••• (saved, hidden)' : 'Paste API key'}" autocomplete="off" size="26"><button data-save="${id}">Save key</button>${has ? `<button class="danger" data-rm="${id}">Remove</button>` : ''}`}</div>
       <div class="row"><select id="m_${id}"><option value="">${esc(cfg.models[id] || (id === 'gemini' ? 'Automatic (best free model)' : 'Choose a model…'))}</option></select><button data-list="${id}">List models</button><button data-use="${id}">Use this</button></div></div>`;
   }
+  const g = await hasKey('groq');
+  h += `<div class="prov"><h3>🎙 Groq (transcription only)<span class="dot ${g ? 'g' : 'r'}"></span><span class="mute">${g ? 'key saved' : 'no key'} · Whisper large-v3, fast, no speaker labels</span></h3>
+    <div class="row"><input type="password" id="k_groq" placeholder="${g ? '•••••••• (saved, hidden)' : 'Paste Groq API key gsk_…'}" autocomplete="off" size="26"><button data-save="groq">Save key</button>${g ? '<button class="danger" data-rm="groq">Remove</button>' : ''}</div></div>
+    <div class="row"><b>Transcribe with:</b><label class="chk"><input type="radio" name="trx" value="gemini" ${cfg.transcriber !== 'groq' ? 'checked' : ''}> Gemini (speaker labels, own script)</label><label class="chk"><input type="radio" name="trx" value="groq" ${cfg.transcriber === 'groq' ? 'checked' : ''}> Groq Whisper (fastest)</label></div>`;
   $('#aiBody').innerHTML = h + `<div class="row between"><span class="mute" id="aiMsg">${esc(msg)}</span><button class="p" id="aiTest">Test current AI</button></div>`;
   $('#aiBody').querySelectorAll('[data-save]').forEach(b => b.onclick = async () => { const p = b.dataset.save, k = $('#k_' + p).value.trim(); if (!k) return; await saveKey(p, k); $('#k_' + p).value = '';
-    let m; try { m = `Key saved and working (${(await listModels(p)).length} models).`; } catch (e) { m = 'Key saved, but the check failed: ' + hide(e.message); } drawAI(m); });
+    let m; try { m = p === 'groq' ? 'Groq key saved.' : `Key saved and working (${(await listModels(p)).length} models).`; } catch (e) { m = 'Key saved, but the check failed: ' + hide(e.message); } drawAI(m); });
   $('#aiBody').querySelectorAll('[data-rm]').forEach(b => b.onclick = async () => { if (confirm('Remove the saved key?')) { await saveKey(b.dataset.rm, null); drawAI('Key removed.'); } });
   $('#aiBody').querySelectorAll('[data-list]').forEach(b => b.onclick = async () => { const p = b.dataset.list, sel = $('#m_' + p);
     if (p === 'ollama') cfg.ollamaUrl = $('#olUrl').value.replace(/\/$/, '');
@@ -235,6 +249,7 @@ async function drawAI(msg = '') {
     catch (e) { sel.innerHTML = `<option value="">${esc(hide(e.message))}</option>`; } });
   $('#aiBody').querySelectorAll('[data-use]').forEach(b => b.onclick = async () => { const p = b.dataset.use; cfg.provider = p; cfg.models[p] = $('#m_' + p).value || cfg.models[p] || '';
     if (p === 'ollama') cfg.ollamaUrl = $('#olUrl').value.replace(/\/$/, ''); await store.setting('ai', cfg); drawAI('Now using ' + PROVIDERS[p]); });
+  $('#aiBody').querySelectorAll('[name=trx]').forEach(x => x.onchange = async () => { cfg.transcriber = x.value; await store.setting('ai', cfg); drawAI('Transcription will use ' + (x.value === 'groq' ? 'Groq Whisper' : 'Gemini')); });
   $('#aiTest').onclick = async () => { $('#aiMsg').textContent = 'Testing…'; try { const r = await generate(cfg, 'Reply with exactly: OK'); $('#aiMsg').textContent = `✓ ${r.used} answered: ${r.text.trim().slice(0, 30)}`; } catch (e) { $('#aiMsg').textContent = '✗ ' + hide(e.message); } };
 }
 
