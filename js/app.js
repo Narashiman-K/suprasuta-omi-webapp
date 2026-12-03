@@ -1,5 +1,6 @@
 // Suprasūtā Omi Recorder, web version: everything runs and stays in this browser.
-import { OmiDevice, recordTs } from './omi.js';
+import { OmiDevice, recordTs, FrameAssembler, recordFrames } from './omi.js';
+import * as disk from './disk.js';
 import { OggOpusWriter, readOggPackets } from './ogg.js';
 import { decodeOpus, decodeFile, removeSilence, toOriginal, mp3, blobToB64, SR } from './audio.js';
 import * as store from './store.js';
@@ -58,29 +59,62 @@ async function startLive() {
   if (!dev || live) return;
   if (dev.codec !== 20 && dev.codec !== 21) return say(`Codec ${dev.codec} not supported yet (Opus expected).`);
   live = newWriter('live', new Date());
-  await dev.startLive((raw, frames) => { live.raw.push(raw); for (const f of frames) live.ogg.write(f);
+  await dev.startLive((raw, frames) => { addRaw(live, raw); for (const f of frames) live.ogg.write(f);
     if (Date.now() - live.started > ROLLOVER_MIN * 60000) { finishLive('rollover'); startLive(); } });
   status();
 }
-function newWriter(source, started) { return { id: uid(source), source, started: +started, ogg: new OggOpusWriter(), raw: [], packets: [], asm: dev?.asm || { lost: 0 } }; }
+function newWriter(source, started, kind = 1) { return { id: uid(source), source, kind, started: +started, ogg: new OggOpusWriter(), raw: [], batch: [], n: 0, chain: Promise.resolve(), asm: dev?.asm || { lost: 0 } }; }
+/** Firmware 3.0.21 frees pendant storage as soon as a block is sent, so blocks are committed to browser
+ *  storage every 100 as they arrive; anything interrupted is finished on the next visit (recoverPending). */
+function addRaw(w, d) { const it = { t: Date.now(), d }; w.raw.push(it); w.batch.push(it); if (w.batch.length >= 100) flushPending(w); }
+function flushPending(w) { if (!w.batch.length) return w.chain; const items = w.batch; w.batch = [];
+  const key = `${w.id}:${String(w.n++).padStart(6, '0')}`, v = { id: w.id, source: w.source, kind: w.kind, started: w.started, items };
+  return (w.chain = w.chain.then(() => store.put('pending', v, key))); }
 async function finishLive(reason) {
   const w = live; live = null; status(); if (!w) return;
   await dev?.stopLive(); for (const f of dev?.asm?.flush() || []) w.ogg.write(f);
   if (w.ogg.packets) await saveWriter(w, { closed_because: reason, lost_notifications: dev?.asm?.lost || 0 });
 }
-function rawBlob(items) { // every notification/record as received: [u16 length][bytes]...
-  return new Blob(items.flatMap(x => [new Uint8Array([x.length & 255, x.length >> 8]), x]), { type: 'application/octet-stream' });
+function rawBlob(items, kind) { // same format as the Windows app: "OMIRAW1\n" then [kind u8][time ms u64][length u16][bytes] per block
+  const parts = [new TextEncoder().encode('OMIRAW1\n')];
+  for (const { t, d } of items) { const h = new DataView(new ArrayBuffer(11)); h.setUint8(0, kind); h.setBigUint64(1, BigInt(t), true); h.setUint16(9, d.length, true); parts.push(new Uint8Array(h.buffer), d); }
+  return new Blob(parts, { type: 'application/octet-stream' });
 }
 async function saveWriter(w, extra = {}) {
-  const ogg = w.ogg.close(), id = w.id;
-  await store.put('blobs', ogg, id + ':ogg'); await store.put('blobs', rawBlob(w.raw), id + ':raw');
+  await flushPending(w);
+  const ogg = w.ogg.close(), id = w.id, raw = rawBlob(w.raw, w.kind);
+  await store.put('blobs', ogg, id + ':ogg'); await store.put('blobs', raw, id + ':raw');
   const r = { id, source: w.source, started: w.started, duration_s: w.ogg.seconds, frames: w.ogg.packets, status: 'saved', blobs: { ogg: id + ':ogg', raw: id + ':raw' }, ...extra };
-  await store.put('recs', r); list(); prepare(r).catch(e => say(hide(e.message)));
+  await store.put('recs', r);
+  await toDisk(r, { 'original.omiraw': raw, 'original.ogg': ogg });
+  for (const k of await store.keys('pending')) if (k.startsWith(id + ':')) await store.del('pending', k); // safe now: saved in two places
+  list(); prepare(r).catch(e => say(hide(e.message)));
   return r;
+}
+async function toDisk(r, files) { // files on this computer; quietly waits if no folder is chosen yet
+  try { const root = await disk.folder(false); if (!root) { r.diskPending = true; await store.put('recs', r); return false; }
+    const meta = new Blob([JSON.stringify({ id: r.id, source: r.source, started: new Date(r.started).toISOString(), duration_s: r.duration_s, frames: r.frames }, null, 1)], { type: 'application/json' });
+    await disk.save(root, r, { ...files, 'meta.json': meta }); delete r.diskPending; await store.put('recs', r); return true; }
+  catch (e) { say('Could not save to the folder: ' + e.message); return false; }
+}
+async function recoverPending() { // finish recordings that were interrupted (tab closed, crash) before saving
+  const ks = (await store.keys('pending')).sort(), groups = {};
+  for (const k of ks) (groups[k.split(':')[0]] ||= []).push(k);
+  for (const [id, keys] of Object.entries(groups)) {
+    const parts = []; for (const k of keys) parts.push(await store.get('pending', k));
+    const p0 = parts[0], w = { ...newWriter(p0.source, p0.started, p0.kind), id }, asm = new FrameAssembler();
+    for (const it of parts.flatMap(p => p.items)) { w.raw.push(it); for (const f of (p0.kind === 2 ? recordFrames(it.d) : asm.push(it.d))) w.ogg.write(f); }
+    for (const f of asm.flush()) w.ogg.write(f);
+    if (w.ogg.packets) await saveWriter(w, { recovered: true }); else for (const k of keys) await store.del('pending', k);
+    say(`Recovered an interrupted ${p0.source} recording.`);
+  }
 }
 
 $('#syncBtn').onclick = async () => {
-  if (!dev) return; finishLive('sync');
+  if (!dev) return;
+  let root = null; try { root = await disk.folder(true); } catch { /* chooser closed */ }
+  if (!root) return showOv('result', 'Choose your recordings folder first (📁 button). The pendant frees its storage as soon as it sends audio, so every copy must land in a folder on this computer.');
+  dirLabel(); finishLive('sync');
   const seen = new Set(await store.keys('seen')); const writers = []; let w = null, lastTs = 0;
   showOv('sync', 'Copying recordings from the pendant', 'Keep the pendant close', 0);
   try {
@@ -88,8 +122,8 @@ $('#syncBtn').onclick = async () => {
       progress: (p, m) => showOv('sync', 'Copying recordings from the pendant', m, p),
       onRecord: async (rec, frames, key, rtc) => {
         const ts = recordTs(rec);
-        if (!w || (ts && lastTs && ts - lastTs > 600)) { w = newWriter('pendant', ts && rtc ? new Date(ts * 1000) : new Date()); w.keys = []; writers.push(w); }
-        if (ts) lastTs = ts; w.raw.push(rec); for (const f of frames) w.ogg.write(f); w.keys.push(key);
+        if (!w || (ts && lastTs && ts - lastTs > 600)) { w = newWriter('pendant', ts && rtc ? new Date(ts * 1000) : new Date(), 2); w.keys = []; writers.push(w); }
+        if (ts) lastTs = ts; addRaw(w, rec); for (const f of frames) w.ogg.write(f); w.keys.push(key);
       },
       commit: async () => { for (const x of writers) { if (!x.ogg.packets) continue; await saveWriter(x, { pendant: true }); for (const k of x.keys) await store.put('seen', 1, k); } return true; } });
     closeOv(); showOv('result', res.message);
@@ -102,7 +136,7 @@ $('#importFile').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   const id = uid('import'); await store.put('blobs', f, id + ':file');
   const r = { id, source: 'import', name: f.name, started: f.lastModified || Date.now(), duration_s: 0, status: 'saved', blobs: { file: id + ':file' } };
-  await store.put('recs', r); list(); await prepare(r); openRec(id);
+  await store.put('recs', r); await toDisk(r, { [f.name]: f }); list(); await prepare(r); openRec(id);
 };
 
 /* ---------- processing: MP3s and silence removal ---------- */
@@ -118,6 +152,7 @@ async function prepare(r) {
     if (speech.length) { await store.put('blobs', mp3(speech), r.id + ':trim'); r.blobs.trim = r.id + ':trim'; }
     Object.assign(r, { duration_s: x.length / SR, speech_s: speech.length / SR, map, status: speech.length / SR < 0.5 ? 'no speech' : 'ready' });
     await store.put('recs', r);
+    await toDisk(r, { 'review-full.mp3': await store.get('blobs', r.blobs.full), 'review-trimmed.mp3': r.blobs.trim ? await store.get('blobs', r.blobs.trim) : null });
   } finally { closeOv(); list(); }
 }
 
@@ -138,7 +173,8 @@ async function transcribe(r) {
       for (const s of j.segments || []) { const t0 = clips[i].off + s.start, t1 = clips[i].off + s.end;
         segs.push({ t0, t1, o0: toOriginal(t0, map), o1: toOriginal(t1, map), label: 'Speaker 1', lang: j.language || '', text: s.text.trim(), roman: s.text.trim(), engine: 'Groq (whisper-large-v3)' }); }
     }
-    r.transcript = segs; r.status = 'transcribed'; await store.put('recs', r); return;
+    r.transcript = segs; r.status = 'transcribed'; await store.put('recs', r);
+    await toDisk(r, { 'transcript.json': new Blob([JSON.stringify({ id: r.id, segments: segs }, null, 1)], { type: 'application/json' }) }); return;
   }
   for (let i = 0; i < clips.length; i += 3) {
     showOv('tr', 'Transcribing', `Part ${i + 1} of ${clips.length} · audio goes only to Gemini`, Math.round(i * 100 / clips.length));
@@ -147,6 +183,7 @@ async function transcribe(r) {
       segs.push({ t0, t1, o0: toOriginal(t0, map), o1: toOriginal(t1, map), label: s.speaker || 'Speaker 1', lang: s.lang || '', text: s.text || '', roman: s.roman || s.text || '', engine: used }); }
   }
   r.transcript = segs.sort((a, b) => a.t0 - b.t0); r.status = 'transcribed'; await store.put('recs', r);
+  await toDisk(r, { 'transcript.json': new Blob([JSON.stringify({ id: r.id, segments: r.transcript }, null, 1)], { type: 'application/json' }) });
 }
 
 /* ---------- list, detail, player ---------- */
@@ -166,7 +203,7 @@ async function list() {
   $('#list').innerHTML = rs.length ? '' : 'None yet.';
   for (const r of rs) {
     const d = document.createElement('div'); d.className = 'rec lit' + (r.id === cur ? ' on' : '');
-    d.innerHTML = `<div class="rrow"><div><b>${new Date(r.started).toLocaleString('en-GB')}</b> · ${esc(r.source)}<br><span class="mute">🗣 ${r.speech_s != null ? hms(r.speech_s) + ' speech' : '…'} <span class="small">(of ${hms(r.duration_s)})</span> · ${esc(r.status)}</span></div>
+    d.innerHTML = `<div class="rrow"><div><b>${new Date(r.started).toLocaleString('en-GB')}</b> · ${esc(r.source)}<br><span class="mute">🗣 ${r.speech_s != null ? hms(r.speech_s) + ' speech' : '…'} <span class="small">(of ${hms(r.duration_s)})</span> · ${esc(r.status)}${r.disk ? ' · 📁' : ' · <b title="Only in this browser so far">not in folder</b>'}</span></div>
       <span class="ract"><button class="mini pb" data-k="rec:${r.id}">${pIcon('rec:' + r.id)}</button><button class="mini danger" title="Delete">🗑</button></span></div>`;
     d.onclick = () => openRec(r.id); const [pb, del] = d.querySelectorAll('button');
     pb.onclick = e => { e.stopPropagation(); playRec(r); }; del.onclick = e => { e.stopPropagation(); delRec(r); };
@@ -175,7 +212,7 @@ async function list() {
   const u = await store.usage(); if (u) $('#usage').textContent = `Browser storage used: ${(u.usage / 1e6).toFixed(1)} MB of ${(u.quota / 1e9).toFixed(1)} GB available.`;
 }
 $('#hideEmpty').onchange = e => { localStorage.hideEmpty = e.target.checked ? 1 : ''; list(); };
-async function delRec(r) { if (!confirm('Delete this recording from this browser? This cannot be undone.')) return; await store.removeRecording(r); if (cur === r.id) { cur = null; $('#detail').innerHTML = '<h2 class="hd"><b>♪</b>Recording</h2><div class="body"><p class="mute">Deleted.</p></div>'; } list(); }
+async function delRec(r) { if (!confirm('Remove this recording from this browser?\n\nIts files in your recordings folder on this computer are kept (delete them there yourself if you really want to).')) return; await store.removeRecording(r); if (cur === r.id) { cur = null; $('#detail').innerHTML = '<h2 class="hd"><b>♪</b>Recording</h2><div class="body"><p class="mute">Deleted.</p></div>'; } list(); }
 function dl(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
 
 async function openRec(id) {
@@ -199,7 +236,8 @@ async function openRec(id) {
     const named = r.transcript.map(s => ({ ...s, label: display(r, s.label) }));
     showOv('mom', 'Writing the minutes of meeting', 'Reading the whole conversation');
     try { const p = mom.prompt(r, named, $('#momLang').value || 'English'), { text, used } = await generate(cfg, p.text, { json: true });
-      r.mom = { ...mom.clean(parseJson(text), p.attendees, named), engine: used, created: new Date().toISOString() }; r.momMd = mom.markdown(r.mom, r); await store.put('recs', r); closeOv(); openRec(id); }
+      r.mom = { ...mom.clean(parseJson(text), p.attendees, named), engine: used, created: new Date().toISOString() }; r.momMd = mom.markdown(r.mom, r); await store.put('recs', r);
+      await toDisk(r, { 'mom.md': new Blob([r.momMd], { type: 'text/markdown' }) }); closeOv(); openRec(id); }
     catch (e) { closeOv(); showOv('result', 'Could not write the minutes: ' + hide(e.message)); } };
   $('#bMp3').onclick = async () => dl(await store.get('blobs', r.blobs.full), name + '.mp3');
   if ($('#bMp3t')) $('#bMp3t').onclick = async () => dl(await store.get('blobs', r.blobs.trim), name + ' (silence removed).mp3');
@@ -253,4 +291,24 @@ async function drawAI(msg = '') {
   $('#aiTest').onclick = async () => { $('#aiMsg').textContent = 'Testing…'; try { const r = await generate(cfg, 'Reply with exactly: OK'); $('#aiMsg').textContent = `✓ ${r.used} answered: ${r.text.trim().slice(0, 30)}`; } catch (e) { $('#aiMsg').textContent = '✗ ' + hide(e.message); } };
 }
 
-applyCollapse(); status(); loadCfg(); list(); store.persist();
+async function dirLabel() { const n = await disk.folderName(), ok = !!(await disk.folder(false));
+  $('#dirName').textContent = n ? `${ok ? 'Saving to' : 'Click to allow'}: ${n}\\recordings` : 'Not chosen: recordings stay only in this browser';
+  $('#dirBtn').textContent = n && ok ? '📁 Change folder' : '📁 Choose recordings folder';
+  $('#banner').textContent ||= n ? '' : 'Choose your recordings folder (📁 in the Pendant card), for example your Suprasuta-Omi-Recording-Project folder on D:. Recordings are then saved there as files.'; }
+$('#dirBtn').onclick = async () => {
+  if (!disk.supported()) return showOv('result', 'This browser cannot save to a folder. Use Chrome or Edge.');
+  try { if (await disk.folderName() && await disk.folder(true)) { if (!confirm('Use a different folder?')) { await saveAll(); return dirLabel(); } await disk.forget(); }
+    await disk.folder(true); } catch { return; }
+  $('#banner').textContent = ''; await saveAll(); dirLabel();
+};
+async function saveAll() { // copy every recording that is still only in the browser into the folder
+  const rs = (await store.all('recs')).filter(r => !r.disk); if (!rs.length) return;
+  showOv('save', 'Saving recordings to your folder', `${rs.length} recording(s)`, 0);
+  let i = 0;
+  for (const r of rs) { const b = k => r.blobs[k] ? store.get('blobs', r.blobs[k]) : null;
+    await toDisk(r, { 'original.omiraw': await b('raw'), 'original.ogg': await b('ogg'), [r.name || 'original-file']: await b('file'), 'review-full.mp3': await b('full'), 'review-trimmed.mp3': await b('trim'),
+      'transcript.json': r.transcript ? new Blob([JSON.stringify({ id: r.id, segments: r.transcript }, null, 1)]) : null, 'mom.md': r.momMd ? new Blob([r.momMd]) : null });
+    showOv('save', 'Saving recordings to your folder', `${++i} of ${rs.length}`, Math.round(i * 100 / rs.length)); }
+  closeOv(); list();
+}
+applyCollapse(); status(); loadCfg(); store.persist(); recoverPending().then(list); dirLabel();

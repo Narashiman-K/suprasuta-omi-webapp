@@ -3,9 +3,9 @@
 let dbp;
 function db() {
   return dbp ||= new Promise((res, rej) => {
-    const r = indexedDB.open('suprasuta-omi', 1);
+    const r = indexedDB.open('suprasuta-omi', 2);
     r.onupgradeneeded = () => { const d = r.result;
-      d.createObjectStore('recs', { keyPath: 'id' }); d.createObjectStore('blobs'); d.createObjectStore('kv'); d.createObjectStore('seen'); };
+      for (const [n, o] of [['recs', { keyPath: 'id' }], ['blobs'], ['kv'], ['seen'], ['pending']]) if (!d.objectStoreNames.contains(n)) d.createObjectStore(n, o); };
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   });
 }
