@@ -10,6 +10,14 @@ export async function folder(ask = false) {
   if (ask && await h.requestPermission({ mode: 'readwrite' }) === 'granted') return h;
   return null;
 }
+/** Merged copies (a selection or the day master) go in <day>/Merged/, like the Windows app. */
+export async function saveMerged(root, d, name, blob) {
+  const rec = await root.getDirectoryHandle('recordings', { create: true }), day = await rec.getDirectoryHandle(dayName(d), { create: true });
+  const m = await day.getDirectoryHandle('Merged', { create: true }), fh = await m.getFileHandle(name, { create: true }), w = await fh.createWritable();
+  await w.write(blob); await w.close();
+  if ((await fh.getFile()).size !== blob.size) throw new Error(`${name} was not written completely`);
+  return `recordings/${dayName(d)}/Merged/${name}`;
+}
 export async function folderName() { const h = await get('kv', 'dirHandle'); return h ? h.name : null; }
 export async function forget() { await put('kv', null, 'dirHandle'); }
 export function dayName(d) { const n = d.getDate(), s = (n % 100 >= 11 && n % 100 <= 13) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th');

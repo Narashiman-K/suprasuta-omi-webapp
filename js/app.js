@@ -2,7 +2,7 @@
 import { OmiDevice, recordTs, FrameAssembler, recordFrames } from './omi.js';
 import * as disk from './disk.js';
 import { OggOpusWriter, readOggPackets } from './ogg.js';
-import { decodeOpus, decodeFile, removeSilence, toOriginal, mp3, blobToB64, SR } from './audio.js';
+import { decodeOpus, decodeFile, removeSilence, toOriginal, mp3, blobToB64, SR, Mp3Stream, callMix, decodeStereo } from './audio.js';
 import * as store from './store.js';
 import { saveKey, hasKey, hide } from './keys.js';
 import { PROVIDERS, listModels, generate, parseJson, groqTranscribe } from './ai.js';
@@ -102,6 +102,7 @@ async function recoverPending() { // finish recordings that were interrupted (ta
   for (const k of ks) (groups[k.split(':')[0]] ||= []).push(k);
   for (const [id, keys] of Object.entries(groups)) {
     const parts = []; for (const k of keys) parts.push(await store.get('pending', k));
+    if (parts[0]?.call) { await saveCall(id, parts[0].started, parts[0].mime, true); continue; }
     const p0 = parts[0], w = { ...newWriter(p0.source, p0.started, p0.kind), id }, asm = new FrameAssembler();
     for (const it of parts.flatMap(p => p.items)) { w.raw.push(it); for (const f of (p0.kind === 2 ? recordFrames(it.d) : asm.push(it.d))) w.ogg.write(f); }
     for (const f of asm.flush()) w.ogg.write(f);
@@ -141,6 +142,7 @@ $('#importFile').onchange = async e => {
 
 /* ---------- processing: MP3s and silence removal ---------- */
 async function samplesOf(r) {
+  if (r.blobs.orig) { const [L, R] = await decodeStereo(await store.get('blobs', r.blobs.orig)); return callMix(L, R).x; }
   if (r.blobs.ogg) return decodeOpus(readOggPackets(new Uint8Array(await (await store.get('blobs', r.blobs.ogg)).arrayBuffer())));
   return decodeFile(await store.get('blobs', r.blobs.file));
 }
@@ -173,7 +175,7 @@ async function transcribe(r) {
       for (const s of j.segments || []) { const t0 = clips[i].off + s.start, t1 = clips[i].off + s.end;
         segs.push({ t0, t1, o0: toOriginal(t0, map), o1: toOriginal(t1, map), label: 'Speaker 1', lang: j.language || '', text: s.text.trim(), roman: s.text.trim(), engine: 'Groq (whisper-large-v3)' }); }
     }
-    r.transcript = segs; r.status = 'transcribed'; await store.put('recs', r);
+    r.transcript = segs; callSides(r); r.status = 'transcribed'; await store.put('recs', r);
     await toDisk(r, { 'transcript.json': new Blob([JSON.stringify({ id: r.id, segments: segs }, null, 1)], { type: 'application/json' }) }); return;
   }
   for (let i = 0; i < clips.length; i += 3) {
@@ -182,7 +184,7 @@ async function transcribe(r) {
     for (const s of parseJson(text).segments || []) { const off = part[(s.clip || 1) - 1]?.off ?? 0, t0 = off + (+s.start || 0), t1 = off + (+s.end || 0);
       segs.push({ t0, t1, o0: toOriginal(t0, map), o1: toOriginal(t1, map), label: s.speaker || 'Speaker 1', lang: s.lang || '', text: s.text || '', roman: s.roman || s.text || '', engine: used }); }
   }
-  r.transcript = segs.sort((a, b) => a.t0 - b.t0); r.status = 'transcribed'; await store.put('recs', r);
+  r.transcript = segs.sort((a, b) => a.t0 - b.t0); callSides(r); r.status = 'transcribed'; await store.put('recs', r);
   await toDisk(r, { 'transcript.json': new Blob([JSON.stringify({ id: r.id, segments: r.transcript }, null, 1)], { type: 'application/json' }) });
 }
 
@@ -197,15 +199,25 @@ async function playRec(r) { const k = 'rec:' + r.id; if (pKey === k) return play
 const display = (r, lab) => r.names?.[lab] || lab;
 
 async function list() {
-  let rs = (await store.all('recs')).sort((a, b) => b.started - a.started);
+  const everything = await store.all('recs'), M = everything.filter(r => r.merged);
+  let rs = everything.filter(r => !r.merged).sort((a, b) => b.started - a.started);
   if (localStorage.hideEmpty === undefined) localStorage.hideEmpty = 1; $('#hideEmpty').checked = !!localStorage.hideEmpty;
   if (localStorage.hideEmpty) rs = rs.filter(r => r.status !== 'no speech' || r.id === cur);
   $('#list').innerHTML = rs.length ? '' : 'None yet.';
+  let lastDay = '';
   for (const r of rs) {
+    const dk = isoDay(new Date(r.started));
+    if (dk !== lastDay) { lastDay = dk;
+      const h = document.createElement('div'); h.className = 'dayhdr';
+      h.innerHTML = `<b>${esc(disk.dayName(new Date(r.started)))}</b><span class="mute">${rs.filter(y => isoDay(new Date(y.started)) === dk).length} recordings</span><button class="mini" title="Merge all of this day's speech into one file">🎧 Day master</button>`;
+      h.querySelector('button').onclick = () => makeMerged(null, dk); $('#list').append(h);
+      for (const m of M.filter(m => m.dayKey === dk).sort((a, b) => (a.merged === 'master' ? -1 : 1))) $('#list').append(mergedRow(m));
+    }
     const d = document.createElement('div'); d.className = 'rec lit' + (r.id === cur ? ' on' : '');
-    d.innerHTML = `<div class="rrow"><div><b>${new Date(r.started).toLocaleString('en-GB')}</b> · ${esc(r.source)}<br><span class="mute">🗣 ${r.speech_s != null ? hms(r.speech_s) + ' speech' : '…'} <span class="small">(of ${hms(r.duration_s)})</span> · ${esc(r.status)}${r.disk ? ' · 📁' : ' · <b title="Only in this browser so far">not in folder</b>'}</span></div>
+    d.innerHTML = `<div class="rrow"><input type="checkbox" class="sel" ${sel.has(r.id) ? 'checked' : ''} title="Select for merging"><div style="flex:1"><b>${new Date(r.started).toLocaleString('en-GB')}</b> · ${esc(r.source)}<br><span class="mute">🗣 ${r.speech_s != null ? hms(r.speech_s) + ' speech' : '…'} <span class="small">(of ${hms(r.duration_s)})</span> · ${esc(r.status)}${r.disk ? ' · 📁' : ' · <b title="Only in this browser so far">not in folder</b>'}</span></div>
       <span class="ract"><button class="mini pb" data-k="rec:${r.id}">${pIcon('rec:' + r.id)}</button><button class="mini danger" title="Delete">🗑</button></span></div>`;
-    d.onclick = () => openRec(r.id); const [pb, del] = d.querySelectorAll('button');
+    d.onclick = () => openRec(r.id); const [pb, del] = d.querySelectorAll('button'), cb = d.querySelector('.sel');
+    cb.onclick = e => { e.stopPropagation(); pick(r.id, cb.checked); };
     pb.onclick = e => { e.stopPropagation(); playRec(r); }; del.onclick = e => { e.stopPropagation(); delRec(r); };
     $('#list').append(d);
   }
@@ -302,13 +314,131 @@ $('#dirBtn').onclick = async () => {
   $('#banner').textContent = ''; await saveAll(); dirLabel();
 };
 async function saveAll() { // copy every recording that is still only in the browser into the folder
-  const rs = (await store.all('recs')).filter(r => !r.disk); if (!rs.length) return;
+  const rs = (await store.all('recs')).filter(r => !r.disk && !r.merged); if (!rs.length) return;
   showOv('save', 'Saving recordings to your folder', `${rs.length} recording(s)`, 0);
   let i = 0;
   for (const r of rs) { const b = k => r.blobs[k] ? store.get('blobs', r.blobs[k]) : null;
-    await toDisk(r, { 'original.omiraw': await b('raw'), 'original.ogg': await b('ogg'), [r.name || 'original-file']: await b('file'), 'review-full.mp3': await b('full'), 'review-trimmed.mp3': await b('trim'),
+    await toDisk(r, { 'original.omiraw': await b('raw'), 'original.ogg': await b('ogg'), 'original.webm': await b('orig'), [r.name || 'original-file']: await b('file'), 'review-full.mp3': await b('full'), 'review-trimmed.mp3': await b('trim'),
       'transcript.json': r.transcript ? new Blob([JSON.stringify({ id: r.id, segments: r.transcript }, null, 1)]) : null, 'mom.md': r.momMd ? new Blob([r.momMd]) : null });
     showOv('save', 'Saving recordings to your folder', `${++i} of ${rs.length}`, Math.round(i * 100 / rs.length)); }
   closeOv(); list();
 }
-applyCollapse(); status(); loadCfg(); store.persist(); recoverPending().then(list); dirLabel();
+/* ---------- merging: silence-removed audio, oldest first; merged files are extra copies ---------- */
+const sel = new Set(), pad2 = n => String(n).padStart(2, '0');
+function isoDay(d) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
+function pick(id, on) { on ? sel.add(id) : sel.delete(id); $('#selN').textContent = sel.size; $('#mergeBar').style.display = sel.size ? '' : 'none'; }
+$('#mergeBtn').onclick = async () => { try { await makeMerged([...sel]); sel.clear(); pick('', false); list(); } catch (e) { closeOv(); showOv('result', 'Could not merge: ' + e.message); } };
+function mergedRow(m) {
+  const d = document.createElement('div'); d.className = 'rec lit merged';
+  d.innerHTML = `<div class="rrow"><input type="checkbox" class="sel" ${sel.has(m.id) ? 'checked' : ''} title="Select to add more recordings to it"><div style="flex:1"><b>${m.merged === 'master' ? '🎧 Day master' : `⧉ Merged ${new Date(m.started).toTimeString().slice(0, 5)} to ${new Date(m.ended).toTimeString().slice(0, 5)}`}</b> · ${m.parts.length} recordings<br><span class="mute">${hms(m.duration_s)} · MP3${m.disk ? ' · 📁' : ''}</span></div>
+    <span class="ract"><button class="mini pb" data-k="m:${m.id}">${pIcon('m:' + m.id)}</button><button class="mini" title="Download">⬇</button><button class="mini danger" title="Delete">🗑</button></span></div>`;
+  const [pb, dlb, del] = d.querySelectorAll('button'), cb = d.querySelector('.sel');
+  cb.onclick = () => pick(m.id, cb.checked);
+  pb.onclick = async () => { const k = 'm:' + m.id; if (pKey === k) return player.paused ? player.play() : player.pause(); pKey = k; player.src = await url(m.blobs.full); player.play(); };
+  dlb.onclick = async () => dl(await store.get('blobs', m.blobs.full), m.fileName);
+  del.onclick = async () => { if (!confirm('Delete this merged copy from this browser? The recordings themselves stay.')) return; await store.removeRecording(m); sel.delete(m.id); pick('', false); list(); };
+  return d;
+}
+async function makeMerged(ids, day = null) {
+  const all = await store.all('recs'), byId = Object.fromEntries(all.map(r => [r.id, r])), kind = day ? 'master' : 'selection';
+  let partIds = [], replaced = [];
+  if (day) partIds = all.filter(r => !r.merged && isoDay(new Date(r.started)) === day).map(r => r.id);
+  else for (const id of ids) { const r = byId[id]; if (!r) continue; if (r.merged) { partIds.push(...r.parts); if (r.merged === 'selection') replaced.push(r); } else partIds.push(id); }
+  const parts = [...new Set(partIds)].map(i => byId[i]).filter(r => r && r.blobs?.trim && (r.speech_s ?? 1) >= 0.5).sort((a, b) => a.started - b.started);
+  if (!parts.length) throw new Error(day ? 'No speech recorded on that day yet.' : 'None of these recordings has audio ready yet.');
+  if (!day && parts.length < 2) throw new Error('Choose at least two recordings (or a merged file and more recordings).');
+  const out = new Mp3Stream(), gap = new Float32Array(Math.round(0.8 * SR));
+  for (let i = 0; i < parts.length; i++) { showOv('merge', day ? 'Making the day master copy' : 'Merging the selected recordings', `${i + 1} of ${parts.length} · silence removed, oldest first`, Math.round(i * 100 / parts.length));
+    out.add(await decodeFile(await store.get('blobs', parts[i].blobs.trim))); if (i < parts.length - 1) out.add(gap); }
+  const blob = out.close(), a = new Date(parts[0].started), b = new Date(parts.at(-1).started), hm = d => `${pad2(d.getHours())}-${pad2(d.getMinutes())}`;
+  const fileName = day ? `${disk.dayName(a)} master.mp3` : `${disk.dayName(a)} ${hm(a)} to ${hm(b)} (${parts.length} recordings).mp3`, dayKey = isoDay(a);
+  const old = all.find(r => r.merged && r.dayKey === dayKey && r.fileName === fileName), id = old?.id || 'm-' + Math.random().toString(16).slice(2, 12);
+  await store.put('blobs', blob, id + ':full');
+  const m = { id, merged: kind, parts: parts.map(p => p.id), fileName, dayKey, source: kind, started: parts[0].started, ended: parts.at(-1).started, duration_s: out.n / SR, status: 'merged', blobs: { full: id + ':full' }, created: Date.now() };
+  try { const root = await disk.folder(false); if (root) m.disk = await disk.saveMerged(root, a, fileName, blob); } catch (e) { say('Could not save the merged file to the folder: ' + e.message); }
+  await store.put('recs', m);
+  for (const r of replaced) if (r.id !== id) await store.removeRecording(r);
+  closeOv(); showOv('result', `${day ? 'Day master' : 'Merged file'} ready: ${fileName}${m.disk ? '\nSaved in ' + m.disk : '\n(Choose a recordings folder to keep a copy on this computer.)'}`); list(); return m;
+}
+async function autoMasters() { // earlier days: make the day master, or re-make it when that day has new recordings
+  if (localStorage.autoMaster === '0' || call) return;
+  const all = await store.all('recs'), today = isoDay(new Date()), days = {};
+  for (const r of all) if (!r.merged && r.blobs?.trim && (r.speech_s ?? 0) >= 0.5) (days[isoDay(new Date(r.started))] ||= []).push(r.id);
+  for (const [d, ids] of Object.entries(days)) { if (d >= today) continue;
+    const m = all.find(r => r.merged === 'master' && r.dayKey === d);
+    if (!m || m.parts.length !== ids.length || ids.some(i => !m.parts.includes(i))) { try { await makeMerged(null, d); closeOv(); } catch { closeOv(); } } }
+}
+
+/* ---------- calls: a call taken in this browser (your microphone + the shared tab or screen sound) ---------- */
+let call = null;
+const lvl = an => { const a = new Float32Array(an.fftSize); an.getFloatTimeDomainData(a); let s = 0; for (const v of a) s += v * v; return Math.sqrt(s / a.length); };
+function callUI() {
+  const c = call; $('#callBtn').textContent = c ? '■ Stop call recording' : '● Record a call'; $('#callLv').style.display = c ? '' : 'none';
+  $('#callMeta').textContent = c ? 'recording' : 'manual';
+  if (c) { $('#callNow').innerHTML = `<b style="color:#9333ea">● Recording the call</b> · ${hms((Date.now() - c.started) / 1000)}`;
+    $('#lvMic').style.width = Math.min(100, Math.sqrt(lvl(c.am)) * 250) + '%'; $('#lvApp').style.width = Math.min(100, Math.sqrt(lvl(c.ad)) * 250) + '%'; }
+  $('#pill').style.setProperty('--st', c ? '#9333ea' : live ? '#dc2626' : dev ? '#2563eb' : '#888');
+}
+async function startCall() {
+  if (call) return;
+  let disp, mic;
+  try { disp = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, systemAudio: 'include', selfBrowserSurface: 'exclude', surfaceSwitching: 'include' }); }
+  catch { return say('Call recording not started: nothing was shared.'); }
+  if (!disp.getAudioTracks().length) { disp.getTracks().forEach(t => t.stop()); return showOv('result', 'No sound was shared. Start again, choose the call\'s tab and tick "Also share tab audio" (or, for the whole screen, "Also share system audio").'); }
+  try { mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+  catch { disp.getTracks().forEach(t => t.stop()); return showOv('result', 'The microphone is blocked for this site. Allow it from the icon in the address bar, then try again.'); }
+  disp.getVideoTracks().forEach(t => t.stop()); // only the sound is kept
+  const ac = new AudioContext({ sampleRate: 48000 }), mg = ac.createChannelMerger(2), dest = ac.createMediaStreamDestination(), am = ac.createAnalyser(), ad = ac.createAnalyser();
+  const sm = ac.createMediaStreamSource(mic), sd = ac.createMediaStreamSource(new MediaStream(disp.getAudioTracks()));
+  sm.connect(mg, 0, 0); sd.connect(mg, 0, 1); sm.connect(am); sd.connect(ad); mg.connect(dest);
+  const mime = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus'].find(t => MediaRecorder.isTypeSupported(t));
+  const rec = new MediaRecorder(dest.stream, { mimeType: mime, audioBitsPerSecond: 56000 }), id = uid('call-web'), started = Date.now(), puts = [];
+  let n = 0; // each second goes into browser storage at once, so a closed tab or crash loses at most a second
+  rec.ondataavailable = e => { if (e.data.size) puts.push(store.put('pending', { call: true, started, mime, blob: e.data }, `${id}:c:${String(n++).padStart(6, '0')}`)); };
+  rec.onstop = () => finishCall();
+  call = { id, started, rec, ac, am, ad, disp, mic, mime, puts };
+  disp.getAudioTracks()[0].onended = () => stopCall(); // sharing stopped from the browser's own bar
+  rec.start(1000);
+  if (live && localStorage.callPause !== '0') { call.pausedPendant = true; await finishLive('call started'); }
+  call.timer = setInterval(callUI, 400); callUI();
+}
+function stopCall() { if (call && call.rec.state !== 'inactive') call.rec.stop(); }
+async function finishCall() {
+  const c = call; call = null; if (!c) return; clearInterval(c.timer);
+  c.disp.getTracks().forEach(t => t.stop()); c.mic.getTracks().forEach(t => t.stop()); c.ac.close();
+  await Promise.all(c.puts); callUI(); $('#callNow').textContent = 'Saving the call…';
+  await saveCall(c.id, c.started, c.mime);
+  if (c.pausedPendant && dev) startLive();
+}
+async function saveCall(id, started, mime, recovered = false) {
+  const ks = (await store.keys('pending')).filter(k => k.startsWith(id + ':c:')).sort();
+  if (!ks.length) return;
+  const blob = new Blob(await Promise.all(ks.map(async k => (await store.get('pending', k)).blob)), { type: mime }), ext = mime.includes('ogg') ? 'ogg' : 'webm';
+  let L, R; try { [L, R] = await decodeStereo(blob); } catch (e) { $('#callNow').textContent = ''; return say('Could not read the call recording (kept for another try): ' + e.message); }
+  const dur = L.length / SR, min = +(localStorage.callMinS ?? 15);
+  if (dur < min) { for (const k of ks) await store.del('pending', k); $('#callNow').textContent = `Call shorter than ${min} s, discarded.`; return; }
+  const { eL, eR } = callMix(L, R);
+  await store.put('blobs', blob, id + ':orig');
+  const r = { id, source: 'call-web', started, duration_s: dur, status: 'saved', call: true, recovered, owner: (localStorage.ownerName || '').trim() || 'You', chan: { l: eL, r: eR }, blobs: { orig: id + ':orig' } };
+  await store.put('recs', r);
+  await toDisk(r, { ['original.' + ext]: blob });
+  for (const k of ks) await store.del('pending', k); // safe now: saved in the browser (and the folder, if chosen)
+  $('#callNow').textContent = `Last call: ${hms(dur)}, ${new Date(started).toTimeString().slice(0, 5)}`;
+  list(); prepare(r).catch(e => say(hide(e.message)));
+}
+function callSides(r) { // lines where your microphone is clearly louder are yours
+  if (!r.call || !r.chan) return;
+  const { l, r: rr } = r.chan, avg = (a, i0, i1) => { let s = 0, c = 0; for (let i = i0; i < i1 && i < a.length; i++) { s += a[i]; c++; } return c ? s / c : 0; };
+  for (const s of r.transcript) { const i0 = Math.floor(s.o0 / 0.05), i1 = Math.max(i0 + 1, Math.ceil(s.o1 / 0.05));
+    if (avg(l, i0, i1) > 2 * avg(rr, i0, i1)) s.label = r.owner || 'You'; }
+}
+if (!navigator.mediaDevices?.getDisplayMedia) { $('#callBtn').disabled = true; $('#callNow').textContent = 'This browser cannot record calls (use Chrome or Edge on a laptop).'; }
+$('#callBtn').onclick = () => call ? stopCall() : startCall().catch(e => showOv('result', 'Could not start: ' + e.message));
+$('#callOptBtn').onclick = () => { const o = $('#callOpts'); o.style.display = o.style.display === 'none' ? '' : 'none'; };
+$('#callPause').checked = localStorage.callPause !== '0'; $('#callPause').onchange = e => localStorage.callPause = e.target.checked ? '1' : '0';
+$('#autoMaster').checked = localStorage.autoMaster !== '0'; $('#autoMaster').onchange = e => localStorage.autoMaster = e.target.checked ? '1' : '0';
+$('#callMin').value = localStorage.callMinS ?? 15; $('#callMin').onchange = e => localStorage.callMinS = +e.target.value || 0;
+$('#ownerName').value = localStorage.ownerName || ''; $('#ownerName').onchange = e => localStorage.ownerName = e.target.value.trim();
+window.addEventListener('beforeunload', e => { if (call) { e.preventDefault(); e.returnValue = ''; } });
+
+applyCollapse(); status(); loadCfg(); store.persist(); recoverPending().then(list).then(autoMasters); dirLabel(); setInterval(autoMasters, 3600000);

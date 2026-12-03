@@ -1,7 +1,7 @@
 # Suprasūtā Omi Recorder (web)
 
 Record, transcribe and summarise conversations from an Omi pendant, in the browser.
-Release **WEB · N-12-2026-1.2**.
+Release **WEB · 2026122.0**.
 
 ## Privacy by design
 

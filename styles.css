@@ -100,3 +100,11 @@ table.mom tr:hover td{background:color-mix(in oklab,var(--el) 8%,transparent)}
 .banner{margin:10px 22px 0;padding:10px 14px;border-radius:10px;font-size:13px;background:color-mix(in oklab,#d97706 14%,var(--raised));border:1px solid color-mix(in oklab,#d97706 45%,var(--line))}
 .banner:empty{display:none}
 input[type=file]{display:none}
+
+.dayhdr{display:flex;align-items:center;gap:8px;margin:12px 2px 4px;font-size:13px}.dayhdr .mute{margin-right:auto}
+.sel{width:16px;height:16px;accent-color:var(--accent);flex:none}
+.rec.merged{border-left:3px solid var(--accent)}
+.warn{color:#d97706;font-weight:600}
+.levels{display:grid;grid-template-columns:auto 1fr;gap:4px 8px;align-items:center;font-size:12px;margin:8px 0}
+.levels i{height:6px;border-radius:3px;background:var(--line);overflow:hidden}.levels b{display:block;height:100%;width:0;background:var(--accent);transition:width .3s}
+.opts{margin-top:8px;display:flex;flex-direction:column;gap:6px;text-align:left}.opts .row{gap:6px;flex-wrap:wrap}
