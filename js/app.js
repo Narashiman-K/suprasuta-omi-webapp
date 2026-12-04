@@ -40,7 +40,7 @@ function status() {
   $('#connBtn').disabled = !!dev; $('#liveBtn').disabled = $('#syncBtn').disabled = $('#discBtn').disabled = !dev;
   $('#liveBtn').textContent = live ? 'Pause recording' : 'Start recording';
 }
-const say = m => { $('#msg').textContent = m; };
+const say = m => { $('#msg').textContent = m; $('#msg').title = m; };
 setInterval(async () => { if (dev) { await dev.battery(); status(); } }, 30000);
 
 /* ---------- pendant ---------- */
@@ -198,32 +198,48 @@ async function url(key) { if (!urls[key]) { const b = await store.get('blobs', k
 async function playRec(r) { const k = 'rec:' + r.id; if (pKey === k) return player.paused ? player.play() : player.pause(); pKey = k; player.src = await url(r.blobs.trim || r.blobs.full); player.play(); }
 const display = (r, lab) => r.names?.[lab] || lab;
 
+let curDay = null;
 async function list() {
-  const everything = await store.all('recs'), M = everything.filter(r => r.merged);
+  const everything = await store.all('recs'), M = everything.filter(r => r.merged), today = isoDay(new Date());
   let rs = everything.filter(r => !r.merged).sort((a, b) => b.started - a.started);
+  curDay ||= today;
+  const days = [...new Set([today, ...rs.map(r => isoDay(new Date(r.started)))])].sort().reverse(), cnt = d => rs.filter(r => isoDay(new Date(r.started)) === d).length;
+  $('#daySel').innerHTML = days.map(d => `<option value="${d}">${esc(disk.dayName(new Date(d + 'T12:00')))}${d === today ? ' (today)' : ''} · ${cnt(d)}</option>`).join('') + '<option value="all">All days</option>';
+  $('#daySel').value = curDay; const all = curDay === 'all';
+  if (!all) rs = rs.filter(r => isoDay(new Date(r.started)) === curDay);
+  const n = rs.length;
   if (localStorage.hideEmpty === undefined) localStorage.hideEmpty = 1; $('#hideEmpty').checked = !!localStorage.hideEmpty;
   if (localStorage.hideEmpty) rs = rs.filter(r => r.status !== 'no speech' || r.id === cur);
-  $('#list').innerHTML = rs.length ? '' : 'None yet.';
+  $('#listMeta').textContent = (all ? `${n} in all` : `${n} recording${n === 1 ? '' : 's'}`) + (n > rs.length ? ` · ${n - rs.length} silent hidden` : '');
+  $('#dmBtn').style.display = all ? 'none' : '';
+  $('#list').innerHTML = '';
+  if (!all) for (const m of M.filter(m => m.dayKey === curDay).sort((a, b) => (a.merged === 'master' ? -1 : 1))) $('#list').append(mergedRow(m));
   let lastDay = '';
   for (const r of rs) {
-    const dk = isoDay(new Date(r.started));
-    if (dk !== lastDay) { lastDay = dk;
+    const dk = isoDay(new Date(r.started)), when = new Date(r.started);
+    if (all && dk !== lastDay) { lastDay = dk;
       const h = document.createElement('div'); h.className = 'dayhdr';
-      h.innerHTML = `<b>${esc(disk.dayName(new Date(r.started)))}</b><span class="mute">${rs.filter(y => isoDay(new Date(y.started)) === dk).length} recordings</span><button class="mini" title="Merge all of this day's speech into one file">🎧 Day master</button>`;
+      h.innerHTML = `<b>${esc(disk.dayName(when))}</b><span class="mute">${rs.filter(y => isoDay(new Date(y.started)) === dk).length}</span><button class="mini" title="Merge all of this day's speech into one file">🎧 Day master</button>`;
       h.querySelector('button').onclick = () => makeMerged(null, dk); $('#list').append(h);
       for (const m of M.filter(m => m.dayKey === dk).sort((a, b) => (a.merged === 'master' ? -1 : 1))) $('#list').append(mergedRow(m));
     }
     const d = document.createElement('div'); d.className = 'rec lit' + (r.id === cur ? ' on' : '');
-    d.innerHTML = `<div class="rrow"><input type="checkbox" class="sel" ${sel.has(r.id) ? 'checked' : ''} title="Select for merging"><div style="flex:1"><b>${new Date(r.started).toLocaleString('en-GB')}</b> · ${esc(r.source)}<br><span class="mute">🗣 ${r.speech_s != null ? hms(r.speech_s) + ' speech' : '…'} <span class="small">(of ${hms(r.duration_s)})</span> · ${esc(r.status)}${r.disk ? ' · 📁' : ' · <b title="Only in this browser so far">not in folder</b>'}</span></div>
-      <span class="ract"><button class="mini pb" data-k="rec:${r.id}">${pIcon('rec:' + r.id)}</button><button class="mini danger" title="Delete">🗑</button></span></div>`;
+    d.innerHTML = `<div class="rrow"><input type="checkbox" class="sel" ${sel.has(r.id) ? 'checked' : ''} title="Select for merging"><div class="rinfo"><div class="l1"><b>${all ? when.toLocaleString('en-GB').slice(0, 17) : when.toTimeString().slice(0, 8)}</b> <span class="chip">${esc(r.source)}</span></div><div class="l2 mute">🗣 ${r.speech_s != null ? hms(r.speech_s) : '…'} of ${hms(r.duration_s)} · ${esc(r.status)}${r.disk ? ' · 📁' : ' · <b title="Only in this browser so far">not in folder</b>'}</div></div>
+      <span class="ract"><button class="mini pb" data-k="rec:${r.id}">${pIcon('rec:' + r.id)}</button><button class="mini danger" title="Remove from this browser">🗑</button></span></div>`;
     d.onclick = () => openRec(r.id); const [pb, del] = d.querySelectorAll('button'), cb = d.querySelector('.sel');
     cb.onclick = e => { e.stopPropagation(); pick(r.id, cb.checked); };
     pb.onclick = e => { e.stopPropagation(); playRec(r); }; del.onclick = e => { e.stopPropagation(); delRec(r); };
     $('#list').append(d);
   }
+  if (!$('#list').children.length) $('#list').innerHTML = `<p class="mute">No recordings ${curDay === today ? 'today' : 'on ' + esc(disk.dayName(new Date(curDay + 'T12:00')))}${n ? ' with speech (silent ones are hidden)' : ''}. Choose another day above.</p>`;
   const u = await store.usage(); if (u) $('#usage').textContent = `Browser storage used: ${(u.usage / 1e6).toFixed(1)} MB of ${(u.quota / 1e9).toFixed(1)} GB available.`;
 }
 $('#hideEmpty').onchange = e => { localStorage.hideEmpty = e.target.checked ? 1 : ''; list(); };
+const pickDay = d => { curDay = d; sel.clear(); pick('', false); list(); };
+$('#daySel').onchange = e => pickDay(e.target.value);
+const dayStep = k => { const o = [...$('#daySel').options].map(x => x.value).filter(v => v !== 'all'), i = o.indexOf(curDay); if (curDay !== 'all' && o[i + k]) pickDay(o[i + k]); };
+$('#dayPrev').onclick = () => dayStep(1); $('#dayNext').onclick = () => dayStep(-1);
+$('#dmBtn').onclick = () => makeMerged(null, curDay).catch(e => { closeOv(); showOv('result', e.message); });
 async function delRec(r) { if (!confirm('Remove this recording from this browser?\n\nIts files in your recordings folder on this computer are kept (delete them there yourself if you really want to).')) return; await store.removeRecording(r); if (cur === r.id) { cur = null; $('#detail').innerHTML = '<h2 class="hd"><b>♪</b>Recording</h2><div class="body"><p class="mute">Deleted.</p></div>'; } list(); }
 function dl(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
 

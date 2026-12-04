@@ -108,3 +108,33 @@ input[type=file]{display:none}
 .levels{display:grid;grid-template-columns:auto 1fr;gap:4px 8px;align-items:center;font-size:12px;margin:8px 0}
 .levels i{height:6px;border-radius:3px;background:var(--line);overflow:hidden}.levels b{display:block;height:100%;width:0;background:var(--accent);transition:width .3s}
 .opts{margin-top:8px;display:flex;flex-direction:column;gap:6px;text-align:left}.opts .row{gap:6px;flex-wrap:wrap}
+
+/* 2026122.0: compact, steady layout (nothing moves when a status changes) */
+#cw:empty{display:none}
+.card{padding:10px 12px 12px}
+.card:hover,.rec:hover,.rec.on{transform:none}
+h2{margin:0 0 8px;font-size:12.5px}
+h2 b{width:24px;height:24px;font-size:13px}
+h2 b svg{width:14px;height:14px}
+button,.btn{padding:5px 10px;font-size:13px;border-radius:8px}
+button.mini,.btn.mini{padding:2px 7px;font-size:12px;margin-left:0}
+.grid2{gap:6px;margin:8px 0}.grid2 button{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row{gap:6px;margin:6px 0}
+h2.hd{white-space:nowrap}h2 .corner{white-space:nowrap}
+.statusline{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1.5em;text-align:left;margin-top:4px}
+#callNow{min-height:3em}
+.ltools{display:flex;flex-direction:column;gap:6px;padding-bottom:8px;margin-bottom:4px;border-bottom:1px solid var(--line)}
+.tl{display:flex;align-items:center;gap:6px;min-width:0}
+.tl select{flex:1;min-width:0;padding:3px 6px;font-size:13px}
+.tl .vol{flex:1;min-width:60px;width:auto}
+.tl label.chk{padding:2px 4px;white-space:nowrap}
+#mergeBar{display:inline-flex;gap:4px;align-items:center}
+.rec{padding:6px 8px;margin:4px 0}
+.rinfo{flex:1;min-width:0}
+.rinfo .l1,.rinfo .l2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rinfo .l2{font-size:12px}
+.chip{display:inline-block;font-size:11px;line-height:1.5;padding:0 6px;border-radius:6px;background:color-mix(in oklab,var(--el) 22%,transparent);color:var(--soft);font-weight:500}
+.ract{gap:4px}
+.dayhdr{margin:8px 0 2px}
+@media(min-width:1201px){main{grid-template-columns:minmax(270px,320px) minmax(0,1fr) minmax(330px,390px);gap:12px;padding:12px 14px}.col{gap:12px}
+ .c-list .body{max-height:calc(100vh - 140px)}.col-r{top:62px}}
