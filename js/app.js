@@ -66,7 +66,7 @@ function onDisconnected(d) {
 }
 async function tryReconnect() { // same pendant as before: no chooser needed while this page stays open
   clearTimeout(retryT); if (dev || !lastDev) return;
-  if (document.hidden) return; // the phone stops Bluetooth for hidden pages; carries on when you come back
+  if (asleep()) return; // a browser stops Bluetooth for hidden pages; carries on when you come back
   try { await lastDev.connect(); attach(lastDev); say('Pendant reconnected.'); }
   catch { recon(true); retryT = setTimeout(tryReconnect, backoff); backoff = Math.min(60000, backoff * 2); }
 }
@@ -92,8 +92,11 @@ $('#discBtn').onclick = () => { if (confirm('Disconnect the pendant so your phon
 /* ---------- screen lock: keep awake, or let it lock and reconnect afterwards ---------- */
 const inAndroidApp = () => !!window.Capacitor?.isNativePlatform?.();
 const lockMode = () => { const m = localStorage.lockMode || 'awake'; return m === 'android' && !inAndroidApp() ? 'reconnect' : m; };
-let wl = null;
+let wl = null, fgOn = false;
+const asleep = () => document.hidden && !fgOn; // hidden page in a browser; the Android app carries on in the background
 async function keepAwake() {
+  if (inAndroidApp() && window.__omiNative) { const on = lockMode() === 'android' && !!(dev || lastDev || live || syncing || call || prepBusy);
+    if (on !== fgOn) { fgOn = on; globalThis.__omiKeepRunning = on; window.__omiNative.keepAlive(on, syncing ? 'Copying recordings from the pendant' : live ? 'Recording from your Omi pendant' : 'Connected to your Omi pendant').catch(() => { fgOn = false; globalThis.__omiKeepRunning = false; }); } }
   const want = lockMode() === 'awake' && !document.hidden && !!(live || syncing || call || prepBusy);
   try { if (want && !wl && 'wakeLock' in navigator) { wl = await navigator.wakeLock.request('screen'); wl.addEventListener('release', () => { wl = null; }); }
     else if (!want && wl) { const w = wl; wl = null; await w.release(); } } catch { /* not allowed right now */ }
@@ -174,6 +177,7 @@ $('#syncBtn').onclick = async () => {
   dirLabel(); finishLive('sync');
   const seen = new Set(await store.keys('seen')); const writers = []; let w = null, lastTs = 0;
   syncing = true; keepAwake();
+  if (fgOn) window.__omiNative.keepAlive(true, 'Copying recordings from the pendant').catch(() => {});
   showOv('sync', 'Copying recordings from the pendant', 'Keep the pendant close', 0);
   try {
     const res = await dev.syncRing({ seen,
@@ -186,7 +190,7 @@ $('#syncBtn').onclick = async () => {
       commit: async () => { for (const x of writers) { if (!x.ogg.packets) continue; await saveWriter(x, { pendant: true }); for (const k of x.keys) await store.put('seen', 1, k); } return true; } });
     closeOv(); showOv('result', res.message);
   } catch (e) { closeOv();
-    if (document.hidden || !dev) { resumeSync = true; say('Sync paused (screen locked or pendant out of reach). Nothing was lost: the pendant keeps everything until it is saved. It carries on by itself when it reconnects.'); }
+    if (asleep() || !dev) { resumeSync = true; say('Sync paused (screen locked or pendant out of reach). Nothing was lost: the pendant keeps everything until it is saved. It carries on by itself when it reconnects.'); }
     else showOv('result', 'Sync stopped, nothing deleted from the pendant: ' + hide(e.message)); }
   finally { syncing = false; }
   startLive();
@@ -209,7 +213,7 @@ async function samplesOf(r) {
 const prepQ = []; let prepBusy = false;
 /** Queue a recording for MP3s and silence removal. The original is always saved before this runs. */
 function prepare(r) { return new Promise((res, rej) => { if (prepQ.some(q => q.r.id === r.id)) return res(); prepQ.push({ r, res, rej, n: 0 }); runPrep(); }); }
-const whenVisible = () => new Promise(res => { if (!document.hidden) return res(); const f = () => { if (!document.hidden) { document.removeEventListener('visibilitychange', f); res(); } }; document.addEventListener('visibilitychange', f); });
+const whenVisible = () => new Promise(res => { if (!asleep()) return res(); const f = () => { if (!document.hidden) { document.removeEventListener('visibilitychange', f); res(); } }; document.addEventListener('visibilitychange', f); });
 async function runPrep() {
   if (prepBusy) return; prepBusy = true;
   try {
@@ -218,7 +222,7 @@ async function runPrep() {
       say(`Making MP3s and removing silence${prepQ.length > 1 ? ` · ${prepQ.length - 1} more waiting` : ''}…`);
       try { q.r.status = 'processing'; await store.put('recs', q.r); list(); await prepOne(q.r); prepQ.shift(); q.res(); }
       catch (e) {
-        if ((e.message === PAUSED || document.hidden) && ++q.n < 30) { q.r.status = 'waiting to process'; await store.put('recs', q.r); list(); continue; }
+        if ((e.message === PAUSED || asleep()) && ++q.n < 30) { q.r.status = 'waiting to process'; await store.put('recs', q.r); list(); continue; }
         prepQ.shift(); q.r.status = 'could not process'; q.r.error = e.message; await store.put('recs', q.r); q.rej(e);
       }
       list();

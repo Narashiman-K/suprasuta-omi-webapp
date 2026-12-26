@@ -1,0 +1,42 @@
+name: Android app
+on:
+  workflow_dispatch: {}
+  push:
+    tags: ['android-v*']
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Web app into the Android project
+        working-directory: mobile
+        run: |
+          npm install --no-audit --no-fund
+          npm run web
+          npx cap add android
+          node scripts/patch-android.mjs
+          mkdir -p assets && cp ../assets/icon-512.png assets/icon.png && cp ../assets/icon-512.png assets/icon-foreground.png
+          npx --yes @capacitor/assets@latest generate --android --iconBackgroundColor '#181b24' --iconBackgroundColorDark '#181b24' --splashBackgroundColor '#0f1117' --splashBackgroundColorDark '#0f1117' || echo "app icons skipped"
+          npx cap sync android
+      - name: Build the APK
+        working-directory: mobile/android
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+      - name: Name it
+        run: |
+          V=$(grep -oP 'WEB · \K[0-9]+\.[0-9]+' index.html)
+          cp mobile/android/app/build/outputs/apk/debug/app-debug.apk "Suprasuta-Omi-Recorder-$V.apk"
+          echo "V=$V" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with: { name: android-apk, path: 'Suprasuta-Omi-Recorder-*.apk' }
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: 'Suprasuta-Omi-Recorder-*.apk'
+          name: 'Android app ${{ env.V }}'
+          body: 'Suprasūtā Omi Recorder for Android (test build). Download the APK on your phone, open it and allow installing from this source. Recordings are saved in Documents/Suprasuta Omi on the phone.'

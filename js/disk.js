@@ -1,8 +1,11 @@
 // Saving recordings as real files in a folder on this computer (File System Access API, Chrome/Edge).
 // Layout matches the Windows app: <folder>/recordings/3rd Dec 2026/3rd Dec 2026 14-31-05 live/...
 import { get, put } from './store.js';
-export const supported = () => 'showDirectoryPicker' in window;
+const N = () => window.__omiNative?.root; // the Android app saves to Documents/Suprasuta Omi on the phone
+const sizeOf = async fh => fh.size ? fh.size() : (await fh.getFile()).size;
+export const supported = () => !!N() || 'showDirectoryPicker' in window;
 export async function folder(ask = false) {
+  if (N()) return N();
   let h = await get('kv', 'dirHandle');
   if (!h && ask) { h = await window.showDirectoryPicker({ id: 'omi-recordings', mode: 'readwrite' }); await put('kv', h, 'dirHandle'); }
   if (!h) return null;
@@ -11,7 +14,7 @@ export async function folder(ask = false) {
   return null;
 }
 /** 'granted', 'prompt' (one tap needed) or null (no folder chosen). */
-export async function state() { const h = await get('kv', 'dirHandle'); if (!h) return null; try { return await h.queryPermission({ mode: 'readwrite' }); } catch { return null; } }
+export async function state() { if (N()) return 'granted'; const h = await get('kv', 'dirHandle'); if (!h) return null; try { return await h.queryPermission({ mode: 'readwrite' }); } catch { return null; } }
 export async function readFile(root, rel) { const p = rel.split('/'); let d = root; for (const x of p.slice(0, -1)) d = await d.getDirectoryHandle(x); return (await d.getFileHandle(p.at(-1))).getFile(); }
 /** Every recording folder under recordings/<day>/ (the Windows app's layout too), and the day's Merged files. */
 export async function* scan(root) {
@@ -31,10 +34,10 @@ export async function saveMerged(root, d, name, blob) {
   const rec = await root.getDirectoryHandle('recordings', { create: true }), day = await rec.getDirectoryHandle(dayName(d), { create: true });
   const m = await day.getDirectoryHandle('Merged', { create: true }), fh = await m.getFileHandle(name, { create: true }), w = await fh.createWritable();
   await w.write(blob); await w.close();
-  if ((await fh.getFile()).size !== blob.size) throw new Error(`${name} was not written completely`);
+  if ((await sizeOf(fh)) !== blob.size) throw new Error(`${name} was not written completely`);
   return `recordings/${dayName(d)}/Merged/${name}`;
 }
-export async function folderName() { const h = await get('kv', 'dirHandle'); return h ? h.name : null; }
+export async function folderName() { if (N()) return N().label; const h = await get('kv', 'dirHandle'); return h ? h.name : null; }
 export async function forget() { await put('kv', null, 'dirHandle'); }
 export function dayName(d) { const n = d.getDate(), s = (n % 100 >= 11 && n % 100 <= 13) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th');
   return `${n}${s} ${d.toLocaleString('en-GB', { month: 'short' })} ${d.getFullYear()}`; }
@@ -52,7 +55,7 @@ export async function save(root, r, files) {
     if (!blob) continue;
     const fh = await dir.getFileHandle(fn, { create: true }), w = await fh.createWritable();
     await w.write(blob); await w.close();
-    if ((await fh.getFile()).size !== blob.size) throw new Error(`${fn} was not written completely`);
+    if ((await sizeOf(fh)) !== blob.size) throw new Error(`${fn} was not written completely`);
   }
   r.diskName = name; r.diskDay = dn; r.disk = `recordings/${dn}/${name}`;
   return r.disk;

@@ -1,0 +1,10 @@
+{
+  "appId": "com.suprasuta.omirecorder",
+  "appName": "Suprasūtā Omi Recorder",
+  "webDir": "www",
+  "plugins": {
+    "BluetoothLe": {
+      "displayStrings": { "scanning": "Looking for your Omi pendant…", "cancel": "Cancel", "availableDevices": "Pendants nearby", "noDeviceFound": "No pendant found. Is it switched on and close by?" }
+    }
+  }
+}

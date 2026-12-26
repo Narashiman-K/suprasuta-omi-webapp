@@ -1,0 +1,21 @@
+{
+  "name": "suprasuta-omi-recorder-android",
+  "private": true,
+  "version": "2026.12.201",
+  "description": "Android app for Suprasuta Omi Recorder, built from the web app in the folder above.",
+  "type": "module",
+  "scripts": {
+    "web": "node scripts/copy-web.mjs && esbuild src/native.js --bundle --format=esm --target=es2020 --outfile=www/js/native.js",
+    "prepare-android": "npm run web && cap add android && node scripts/patch-android.mjs && cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "9.2.1",
+    "@capacitor/core": "9.2.1",
+    "@capacitor/filesystem": "9.0.0",
+    "@capacitor-community/bluetooth-le": "9.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "9.2.1",
+    "esbuild": "^0.25.0"
+  }
+}
