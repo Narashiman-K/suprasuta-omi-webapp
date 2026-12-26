@@ -17,6 +17,15 @@ Release **WEB · 2026122.0**.
 | Connect to the pendant (Web Bluetooth), live recording, pendant storage sync | Yes | No (no Web Bluetooth) |
 | Import audio files, MP3s, silence removal, transcription, minutes of meeting | Yes | Yes |
 
+## On a phone (2026122.1)
+
+- **Install it** (⤓ Install app at the top, or the browser menu's "Install app") and the folder permission is remembered. In a plain browser tab, the first tap on the page after a refresh allows the folder again.
+- **Pendant:** reconnects by itself after a drop while the page stays open. After a refresh it needs one tap on Reconnect, unless the browser's "Use the new permissions backend for Web Bluetooth" flag is on (the app shows how). Brave needs its "Web Bluetooth API" flag switched on first.
+- **When the screen locks** (Pendant card): keep the screen awake while recording, syncing or processing; or let it lock and reconnect when you come back; or use the Android app, which keeps working with the screen locked.
+- **Nothing is lost:** the original audio is saved first; MP3s and silence removal run after it in a queue that pauses when the screen locks and carries on when you return. A sync cut short leaves everything on the pendant.
+- **Your folder:** choosing a folder that already has recordings (this app's or the Windows app's `recordings\<day>\...` layout) lists them by day, with transcripts, minutes and merged files.
+- **⟲ New session** forgets the pendant, folder and settings, to pair another pendant or start fresh. Files in the folder are never deleted. Recordings carry the pendant's name, so several pendants can share one folder.
+
 Limits compared with the Windows app: the tab must stay open while recording; live recordings are cut every 15 minutes; transcription and speaker labels come from Gemini (browsers are too slow for the offline models); no voice recognition across recordings yet.
 
 ## Run locally

@@ -1,14 +1,17 @@
 // Suprasūtā Omi Recorder, web version: everything runs and stays in this browser.
-import { OmiDevice, recordTs, FrameAssembler, recordFrames } from './omi.js';
+import { OmiDevice, recordTs, FrameAssembler, recordFrames, sha1 } from './omi.js';
 import * as disk from './disk.js';
 import { OggOpusWriter, readOggPackets } from './ogg.js';
-import { decodeOpus, decodeFile, removeSilence, toOriginal, mp3, blobToB64, SR, Mp3Stream, callMix, decodeStereo } from './audio.js';
+import { decodeOpus, decodeFile, removeSilence, toOriginal, mp3, blobToB64, SR, Mp3Stream, callMix, decodeStereo, PAUSED } from './audio.js';
 import * as store from './store.js';
 import { saveKey, hasKey, hide } from './keys.js';
 import { PROVIDERS, listModels, generate, parseJson, groqTranscribe } from './ai.js';
 import * as mom from './mom.js';
 
 const $ = s => document.querySelector(s);
+/** Audio kept in this browser, or (key "disk:<path>") a file in the recordings folder, for recordings found there. */
+async function getB(key) { if (!key) return null; if (!key.startsWith('disk:')) return store.get('blobs', key);
+  const root = await disk.folder(false); if (!root) throw new Error('Allow the recordings folder first (tap the 📁 button).'); return disk.readFile(root, key.slice(5)); }
 const esc = s => (s ?? '').toString().replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const hms = mom.hms, uid = p => new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '') + '-' + p + '-' + Math.random().toString(16).slice(2, 8);
 const ROLLOVER_MIN = 15; // browsers process long audio in memory, so live recordings are cut every 15 minutes
@@ -44,15 +47,68 @@ const say = m => { $('#msg').textContent = m; $('#msg').title = m; };
 setInterval(async () => { if (dev) { await dev.battery(); status(); } }, 30000);
 
 /* ---------- pendant ---------- */
-if (!OmiDevice.supported()) $('#banner').textContent = 'This browser cannot connect to the pendant over Bluetooth. Use Chrome or Edge on a laptop or an Android phone (iPhone and Safari are not supported). You can still import audio files.';
-function onDisconnected() { finishLive('disconnected'); dev = null; status(); say('Pendant disconnected.'); }
-$('#connBtn').onclick = async () => {
-  try { showOv('scan', 'Choose your Omi pendant', 'Pick it in the browser window that opens'); dev = await new OmiDevice().pick(); }
-  catch (e) { closeOv(); return say(e.name === 'NotFoundError' ? 'No pendant chosen.' : hide(e.message)); }
-  closeOv(); dev.addEventListener('disconnected', onDisconnected); status(); startLive();
+const BROWSER = navigator.brave ? 'brave' : /Edg[A]?\//.test(navigator.userAgent) ? 'edge' : 'chrome';
+if (!OmiDevice.supported()) $('#banner').textContent = BROWSER === 'brave'
+  ? 'Brave has Bluetooth switched off. Open brave://flags, turn on "Web Bluetooth API", tap Relaunch, then open this page again.'
+  : 'This browser cannot connect to the pendant over Bluetooth. Use Chrome, Edge or Brave on a laptop or an Android phone (iPhone and Safari are not supported). You can still import audio files.';
+let lastDev = null, userDisc = false, backoff = 3000, retryT = null, resumeSync = false, syncing = false;
+const savedPendant = () => localStorage.pendantName || '';
+function attach(d) {
+  dev = d; lastDev = d; backoff = 3000; clearTimeout(retryT); localStorage.pendantName = d.dev.name || '';
+  d.onDisc ||= () => onDisconnected(d); d.addEventListener('disconnected', d.onDisc);
+  recon(false); status(); startLive();
+  if (resumeSync) { resumeSync = false; setTimeout(() => $('#syncBtn').click(), 1000); }
+}
+function onDisconnected(d) {
+  if (dev !== d) return; finishLive('disconnected'); dev = null; status();
+  if (userDisc) { userDisc = false; lastDev = null; return say('Pendant disconnected.'); }
+  say('Pendant disconnected. Reconnecting by itself…'); tryReconnect();
+}
+async function tryReconnect() { // same pendant as before: no chooser needed while this page stays open
+  clearTimeout(retryT); if (dev || !lastDev) return;
+  if (document.hidden) return; // the phone stops Bluetooth for hidden pages; carries on when you come back
+  try { await lastDev.connect(); attach(lastDev); say('Pendant reconnected.'); }
+  catch { recon(true); retryT = setTimeout(tryReconnect, backoff); backoff = Math.min(60000, backoff * 2); }
+}
+function recon(show) { // one-tap reconnect bar
+  $('#recon').style.display = show && !dev ? '' : 'none'; if (!show) return;
+  $('#reconTxt').textContent = `${savedPendant() || 'Your pendant'} is not connected.`;
+  $('#btTip').style.display = OmiDevice.canRemember() ? 'none' : '';
+}
+$('#reconBtn').onclick = async () => {
+  try { if (lastDev) { await lastDev.connect(); return attach(lastDev); } } catch { /* chooser below */ }
+  try { const d = new OmiDevice(); await d.pick(savedPendant() || null); attach(d); }
+  catch (e) { say(e.name === 'NotFoundError' ? 'Pendant not found. Is it switched on and close by?' : hide(e.message)); }
 };
-(async () => { try { const d = new OmiDevice(); if (await d.reuse()) { dev = d; dev.addEventListener('disconnected', onDisconnected); status(); startLive(); } } catch { /* chooser needed */ } })();
-$('#discBtn').onclick = () => { if (confirm('Disconnect the pendant so your phone can use it?')) { finishLive('disconnected'); dev.disconnect(); } };
+$('#btTip').onclick = () => showOv('result', `To reconnect after a refresh without choosing the pendant again:\n\n1. Open a new tab and go to ${BROWSER}://flags/#enable-web-bluetooth-new-permissions-backend\n2. Set "Use the new permissions backend for Web Bluetooth" to Enabled.\n3. Tap Relaunch, come back here and connect once.\n\nIf your browser does not show that setting, one tap on "Reconnect" is all that is needed.`);
+$('#connBtn').onclick = async () => {
+  try { showOv('scan', 'Choose your Omi pendant', 'Pick it in the browser window that opens'); const d = await new OmiDevice().pick(); closeOv(); attach(d); }
+  catch (e) { closeOv(); return say(e.name === 'NotFoundError' ? 'No pendant chosen.' : hide(e.message)); }
+};
+(async () => { try { const d = new OmiDevice(); if (await d.reuse(savedPendant())) return attach(d); } catch { /* chooser needed */ }
+  if (savedPendant() && OmiDevice.supported()) recon(true); })();
+$('#discBtn').onclick = () => { if (confirm('Disconnect the pendant so your phone can use it?')) { userDisc = true; finishLive('disconnected'); dev.disconnect(); } };
+
+/* ---------- screen lock: keep awake, or let it lock and reconnect afterwards ---------- */
+const inAndroidApp = () => !!window.Capacitor?.isNativePlatform?.();
+const lockMode = () => { const m = localStorage.lockMode || 'awake'; return m === 'android' && !inAndroidApp() ? 'reconnect' : m; };
+let wl = null;
+async function keepAwake() {
+  const want = lockMode() === 'awake' && !document.hidden && !!(live || syncing || call || prepBusy);
+  try { if (want && !wl && 'wakeLock' in navigator) { wl = await navigator.wakeLock.request('screen'); wl.addEventListener('release', () => { wl = null; }); }
+    else if (!want && wl) { const w = wl; wl = null; await w.release(); } } catch { /* not allowed right now */ }
+}
+setInterval(keepAwake, 3000);
+document.addEventListener('visibilitychange', () => { if (document.hidden) return; keepAwake(); tryReconnect(); folderNeedsTap(); runPrep(); });
+function lockUI() {
+  const m = localStorage.lockMode || 'awake';
+  document.querySelectorAll('[name=lockMode]').forEach(x => x.checked = x.value === m);
+  $('#lockNote').textContent = m === 'awake' ? (('wakeLock' in navigator) ? 'The screen stays on while recording, syncing or processing.' : 'This browser cannot keep the screen on; it will reconnect when you come back.')
+    : m === 'reconnect' ? 'When the screen locks the phone stops Bluetooth for this page. It reconnects and carries on when you open it again; nothing is lost.'
+    : inAndroidApp() ? 'Running in the Android app: keeps working with the screen locked.' : 'Install the Android app to keep working with the screen locked. Until then this page reconnects when you come back.';
+  $('#apkLink').style.display = m === 'android' && !inAndroidApp() ? '' : 'none';
+}
+document.querySelectorAll('[name=lockMode]').forEach(x => x.onchange = () => { localStorage.lockMode = x.value; lockUI(); keepAwake(); });
 $('#liveBtn').onclick = () => live ? finishLive('paused') : startLive();
 
 async function startLive() {
@@ -63,7 +119,7 @@ async function startLive() {
     if (Date.now() - live.started > ROLLOVER_MIN * 60000) { finishLive('rollover'); startLive(); } });
   status();
 }
-function newWriter(source, started, kind = 1) { return { id: uid(source), source, kind, started: +started, ogg: new OggOpusWriter(), raw: [], batch: [], n: 0, chain: Promise.resolve(), asm: dev?.asm || { lost: 0 } }; }
+function newWriter(source, started, kind = 1) { return { id: uid(source), source, device: dev?.dev?.name || undefined, kind, started: +started, ogg: new OggOpusWriter(), raw: [], batch: [], n: 0, chain: Promise.resolve(), asm: dev?.asm || { lost: 0 } }; }
 /** Firmware 3.0.21 frees pendant storage as soon as a block is sent, so blocks are committed to browser
  *  storage every 100 as they arrive; anything interrupted is finished on the next visit (recoverPending). */
 function addRaw(w, d) { const it = { t: Date.now(), d }; w.raw.push(it); w.batch.push(it); if (w.batch.length >= 100) flushPending(w); }
@@ -84,7 +140,7 @@ async function saveWriter(w, extra = {}) {
   await flushPending(w);
   const ogg = w.ogg.close(), id = w.id, raw = rawBlob(w.raw, w.kind);
   await store.put('blobs', ogg, id + ':ogg'); await store.put('blobs', raw, id + ':raw');
-  const r = { id, source: w.source, started: w.started, duration_s: w.ogg.seconds, frames: w.ogg.packets, status: 'saved', blobs: { ogg: id + ':ogg', raw: id + ':raw' }, ...extra };
+  const r = { id, source: w.source, device: w.device, started: w.started, duration_s: w.ogg.seconds, frames: w.ogg.packets, status: 'saved', blobs: { ogg: id + ':ogg', raw: id + ':raw' }, ...extra };
   await store.put('recs', r);
   await toDisk(r, { 'original.omiraw': raw, 'original.ogg': ogg });
   for (const k of await store.keys('pending')) if (k.startsWith(id + ':')) await store.del('pending', k); // safe now: saved in two places
@@ -117,6 +173,7 @@ $('#syncBtn').onclick = async () => {
   if (!root) return showOv('result', 'Choose your recordings folder first (📁 button). The pendant frees its storage as soon as it sends audio, so every copy must land in a folder on this computer.');
   dirLabel(); finishLive('sync');
   const seen = new Set(await store.keys('seen')); const writers = []; let w = null, lastTs = 0;
+  syncing = true; keepAwake();
   showOv('sync', 'Copying recordings from the pendant', 'Keep the pendant close', 0);
   try {
     const res = await dev.syncRing({ seen,
@@ -128,7 +185,10 @@ $('#syncBtn').onclick = async () => {
       },
       commit: async () => { for (const x of writers) { if (!x.ogg.packets) continue; await saveWriter(x, { pendant: true }); for (const k of x.keys) await store.put('seen', 1, k); } return true; } });
     closeOv(); showOv('result', res.message);
-  } catch (e) { closeOv(); showOv('result', 'Sync stopped, nothing deleted from the pendant: ' + hide(e.message)); }
+  } catch (e) { closeOv();
+    if (document.hidden || !dev) { resumeSync = true; say('Sync paused (screen locked or pendant out of reach). Nothing was lost: the pendant keeps everything until it is saved. It carries on by itself when it reconnects.'); }
+    else showOv('result', 'Sync stopped, nothing deleted from the pendant: ' + hide(e.message)); }
+  finally { syncing = false; }
   startLive();
 };
 
@@ -137,25 +197,44 @@ $('#importFile').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   const id = uid('import'); await store.put('blobs', f, id + ':file');
   const r = { id, source: 'import', name: f.name, started: f.lastModified || Date.now(), duration_s: 0, status: 'saved', blobs: { file: id + ':file' } };
-  await store.put('recs', r); await toDisk(r, { [f.name]: f }); list(); await prepare(r); openRec(id);
+  await store.put('recs', r); await toDisk(r, { [f.name]: f }); list(); await prepare(r).catch(e => say(hide(e.message))); openRec(id);
 };
 
 /* ---------- processing: MP3s and silence removal ---------- */
 async function samplesOf(r) {
-  if (r.blobs.orig) { const [L, R] = await decodeStereo(await store.get('blobs', r.blobs.orig)); return callMix(L, R).x; }
-  if (r.blobs.ogg) return decodeOpus(readOggPackets(new Uint8Array(await (await store.get('blobs', r.blobs.ogg)).arrayBuffer())));
-  return decodeFile(await store.get('blobs', r.blobs.file));
+  if (r.blobs.orig) { const [L, R] = await decodeStereo(await getB(r.blobs.orig)); return callMix(L, R).x; }
+  if (r.blobs.ogg) return decodeOpus(readOggPackets(new Uint8Array(await (await getB(r.blobs.ogg)).arrayBuffer())));
+  return decodeFile(await getB(r.blobs.file));
 }
-async function prepare(r) {
-  showOv('prep', 'Making MP3s and removing silence', r.name || '', null);
+const prepQ = []; let prepBusy = false;
+/** Queue a recording for MP3s and silence removal. The original is always saved before this runs. */
+function prepare(r) { return new Promise((res, rej) => { if (prepQ.some(q => q.r.id === r.id)) return res(); prepQ.push({ r, res, rej, n: 0 }); runPrep(); }); }
+const whenVisible = () => new Promise(res => { if (!document.hidden) return res(); const f = () => { if (!document.hidden) { document.removeEventListener('visibilitychange', f); res(); } }; document.addEventListener('visibilitychange', f); });
+async function runPrep() {
+  if (prepBusy) return; prepBusy = true;
   try {
+    while (prepQ.length) {
+      await whenVisible(); const q = prepQ[0];
+      say(`Making MP3s and removing silence${prepQ.length > 1 ? ` · ${prepQ.length - 1} more waiting` : ''}…`);
+      try { q.r.status = 'processing'; await store.put('recs', q.r); list(); await prepOne(q.r); prepQ.shift(); q.res(); }
+      catch (e) {
+        if ((e.message === PAUSED || document.hidden) && ++q.n < 30) { q.r.status = 'waiting to process'; await store.put('recs', q.r); list(); continue; }
+        prepQ.shift(); q.r.status = 'could not process'; q.r.error = e.message; await store.put('recs', q.r); q.rej(e);
+      }
+      list();
+    }
+    say('');
+  } finally { prepBusy = false; }
+}
+async function prepOne(r) {
+  {
     const x = await samplesOf(r), { speech, map } = removeSilence(x);
     await store.put('blobs', mp3(x), r.id + ':full'); r.blobs.full = r.id + ':full';
     if (speech.length) { await store.put('blobs', mp3(speech), r.id + ':trim'); r.blobs.trim = r.id + ':trim'; }
     Object.assign(r, { duration_s: x.length / SR, speech_s: speech.length / SR, map, status: speech.length / SR < 0.5 ? 'no speech' : 'ready' });
     await store.put('recs', r);
-    await toDisk(r, { 'review-full.mp3': await store.get('blobs', r.blobs.full), 'review-trimmed.mp3': r.blobs.trim ? await store.get('blobs', r.blobs.trim) : null });
-  } finally { closeOv(); list(); }
+    await toDisk(r, { 'review-full.mp3': await getB(r.blobs.full), 'review-trimmed.mp3': r.blobs.trim ? await getB(r.blobs.trim) : null });
+  }
 }
 
 /* ---------- transcription (Gemini listens to the audio) ---------- */
@@ -194,7 +273,7 @@ player.volume = +(localStorage.vol || 1); document.querySelectorAll('.vol').forE
 const pIcon = k => pKey === k && !player.paused ? '⏸' : '▶';
 ['play', 'pause', 'ended'].forEach(ev => player.addEventListener(ev, () => document.querySelectorAll('.pb').forEach(b => b.textContent = pIcon(b.dataset.k))));
 $('#stopBtn').onclick = () => { player.pause(); player.currentTime = 0; pKey = null; };
-async function url(key) { if (!urls[key]) { const b = await store.get('blobs', key); if (!b) return null; urls[key] = URL.createObjectURL(b); } return urls[key]; }
+async function url(key) { if (!urls[key]) { const b = await getB(key); if (!b) return null; urls[key] = URL.createObjectURL(b); } return urls[key]; }
 async function playRec(r) { const k = 'rec:' + r.id; if (pKey === k) return player.paused ? player.play() : player.pause(); pKey = k; player.src = await url(r.blobs.trim || r.blobs.full); player.play(); }
 const display = (r, lab) => r.names?.[lab] || lab;
 
@@ -224,7 +303,7 @@ async function list() {
       for (const m of M.filter(m => m.dayKey === dk).sort((a, b) => (a.merged === 'master' ? -1 : 1))) $('#list').append(mergedRow(m));
     }
     const d = document.createElement('div'); d.className = 'rec lit' + (r.id === cur ? ' on' : '');
-    d.innerHTML = `<div class="rrow"><input type="checkbox" class="sel" ${sel.has(r.id) ? 'checked' : ''} title="Select for merging"><div class="rinfo"><div class="l1"><b>${all ? when.toLocaleString('en-GB').slice(0, 17) : when.toTimeString().slice(0, 8)}</b> <span class="chip">${esc(r.source)}</span></div><div class="l2 mute">🗣 ${r.speech_s != null ? hms(r.speech_s) : '…'} of ${hms(r.duration_s)} · ${esc(r.status)}${r.disk ? ' · 📁' : ' · <b title="Only in this browser so far">not in folder</b>'}</div></div>
+    d.innerHTML = `<div class="rrow"><input type="checkbox" class="sel" ${sel.has(r.id) ? 'checked' : ''} title="Select for merging"><div class="rinfo"><div class="l1"><b>${all ? when.toLocaleString('en-GB').slice(0, 17) : when.toTimeString().slice(0, 8)}</b> <span class="chip">${esc(r.source)}${r.device ? ' · ' + esc(r.device) : ''}</span></div><div class="l2 mute">🗣 ${r.speech_s != null ? hms(r.speech_s) : '…'} of ${hms(r.duration_s)} · ${esc(r.status)}${r.disk ? ' · 📁' : ' · <b title="Only in this browser so far">not in folder</b>'}</div></div>
       <span class="ract"><button class="mini pb" data-k="rec:${r.id}">${pIcon('rec:' + r.id)}</button><button class="mini danger" title="Remove from this browser">🗑</button></span></div>`;
     d.onclick = () => openRec(r.id); const [pb, del] = d.querySelectorAll('button'), cb = d.querySelector('.sel');
     cb.onclick = e => { e.stopPropagation(); pick(r.id, cb.checked); };
@@ -244,7 +323,12 @@ async function delRec(r) { if (!confirm('Remove this recording from this browser
 function dl(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
 
 async function openRec(id) {
-  cur = id; const r = await store.get('recs', id), when = new Date(r.started).toLocaleString('en-GB'), name = `Omi ${when.replace(/[/:,]/g, '-')}`;
+  cur = id; const r = await store.get('recs', id);
+  if (r.fromFolder && ((r.hasTranscript && !r.transcript) || (r.hasMom && !r.momMd))) { try { const root = await disk.folder(false); if (root) {
+    if (r.hasTranscript && !r.transcript) r.transcript = JSON.parse(await (await disk.readFile(root, r.disk + '/transcript.json')).text()).segments || [];
+    if (r.hasMom && !r.momMd) r.momMd = await (await disk.readFile(root, r.disk + '/mom.md')).text();
+    await store.put('recs', r); } } catch (e) { say('Could not read the transcript from the folder: ' + e.message); } }
+  const when = new Date(r.started).toLocaleString('en-GB'), name = `Omi ${when.replace(/[/:,]/g, '-')}`;
   let h = `<h2 class="hd"><b>♪</b>${esc(when)} · ${esc(r.source)}<span class="corner">${esc(r.status)}${r.name ? '<br>' + esc(r.name) : ''}</span><i class="chev">▾</i></h2><div class="body">`;
   if (r.blobs.full) h += `<div class="alab">Full recording</div><audio id="full" controls preload="none" src="${await url(r.blobs.full)}"></audio>`;
   if (r.blobs.trim) h += `<div class="alab">Silence removed</div><audio id="trim" controls preload="none" src="${await url(r.blobs.trim)}"></audio>`;
@@ -256,7 +340,7 @@ async function openRec(id) {
     h += `<div class="row">${labs.map(l => `<button class="mini" data-ren="${esc(l)}">✎ ${esc(display(r, l))}</button>`).join('')}<span class="small">rename voices</span></div>`;
     h += r.transcript.map((s, i) => `<div class="seg" data-i="${i}"><span class="mute">${hms(s.o0)}</span><span class="who">${esc(display(r, s.label))}</span><span>${view === 'roman' ? esc(s.roman) : view === 'both' && s.roman !== s.text ? esc(s.text) + '<br><span class="mute">' + esc(s.roman) + '</span>' : esc(s.text)}<div class="mute">${esc(s.lang)} · ${esc(s.engine)}</div></span></div>`).join('');
   } else h += '<p class="mute">Not transcribed yet. Transcription uses Gemini (your key), as browsers are too slow to run the offline models.</p>';
-  if (r.mom) h += momHtml(r.mom);
+  if (r.mom) h += momHtml(r.mom); else if (r.momMd) h += `<section class="card c-fw lit" style="margin-top:14px"><h2><b>📝</b>Minutes of meeting</h2><pre class="md">${esc(r.momMd)}</pre></section>`;
   $('#detail').innerHTML = h + '</div>'; applyCollapse();
   if ($('#view')) { $('#view').value = localStorage.view || 'native'; $('#view').onchange = e => { localStorage.view = e.target.value; openRec(id); }; }
   $('#bTr').onclick = async () => { try { await transcribe(r); closeOv(); openRec(id); list(); } catch (e) { closeOv(); showOv('result', 'Could not transcribe: ' + hide(e.message)); } };
@@ -267,9 +351,9 @@ async function openRec(id) {
       r.mom = { ...mom.clean(parseJson(text), p.attendees, named), engine: used, created: new Date().toISOString() }; r.momMd = mom.markdown(r.mom, r); await store.put('recs', r);
       await toDisk(r, { 'mom.md': new Blob([r.momMd], { type: 'text/markdown' }) }); closeOv(); openRec(id); }
     catch (e) { closeOv(); showOv('result', 'Could not write the minutes: ' + hide(e.message)); } };
-  $('#bMp3').onclick = async () => dl(await store.get('blobs', r.blobs.full), name + '.mp3');
-  if ($('#bMp3t')) $('#bMp3t').onclick = async () => dl(await store.get('blobs', r.blobs.trim), name + ' (silence removed).mp3');
-  if ($('#bOgg')) $('#bOgg').onclick = async () => dl(await store.get('blobs', r.blobs.ogg), name + '.ogg');
+  $('#bMp3').onclick = async () => dl(await getB(r.blobs.full), name + '.mp3');
+  if ($('#bMp3t')) $('#bMp3t').onclick = async () => dl(await getB(r.blobs.trim), name + ' (silence removed).mp3');
+  if ($('#bOgg')) $('#bOgg').onclick = async () => dl(await getB(r.blobs.ogg), name + '.ogg');
   $('#bDel').onclick = () => delRec(r);
   document.querySelectorAll('[data-ren]').forEach(b => b.onclick = async () => { const n = prompt('Name for this voice (in this recording):', display(r, b.dataset.ren)); if (n === null) return; r.names = { ...(r.names || {}), [b.dataset.ren]: n.trim() || b.dataset.ren }; await store.put('recs', r); openRec(id); });
   document.querySelectorAll('.seg').forEach(s => s.onclick = () => { const a = $('#full'); if (a) { a.currentTime = r.transcript[+s.dataset.i].o0; a.play(); } });
@@ -319,21 +403,73 @@ async function drawAI(msg = '') {
   $('#aiTest').onclick = async () => { $('#aiMsg').textContent = 'Testing…'; try { const r = await generate(cfg, 'Reply with exactly: OK'); $('#aiMsg').textContent = `✓ ${r.used} answered: ${r.text.trim().slice(0, 30)}`; } catch (e) { $('#aiMsg').textContent = '✗ ' + hide(e.message); } };
 }
 
+let tapArmed = false;
+async function folderNeedsTap() { // browsers ask again after a refresh (installed apps remember); the first tap on the page allows it
+  if (await disk.state() !== 'prompt' || tapArmed) return; tapArmed = true; dirLabel();
+  const f = async e => { if (e.target.closest('button,a,input,select,label,audio,textarea')) return;
+    document.removeEventListener('click', f, true); tapArmed = false;
+    try { if (await disk.folder(true)) await afterFolder(); } catch { /* refused */ } dirLabel(); };
+  document.addEventListener('click', f, true);
+}
+async function afterFolder() { await saveAll(); await scanFolder(); }
+let scanning = false;
+const hashStr = async s => (await sha1(new TextEncoder().encode(s))).slice(0, 16);
+async function scanFolder() { // recordings already in the folder (from another session, another browser or the Windows app)
+  const root = await disk.folder(false); if (!root || scanning) return; scanning = true;
+  try {
+    const recs = await store.all('recs'), known = new Set(recs.map(r => r.disk).filter(Boolean)), ids = new Set(recs.map(r => r.id)); let added = 0, looked = 0;
+    for await (const e of disk.scan(root)) {
+      if (++looked % 40 === 0) say(`Reading your recordings folder… ${looked} looked at, ${added} new`);
+      if (e.merged) {
+        for (const [fn, fh] of Object.entries(e.files)) { const p = `${e.path}/${fn}`; if (known.has(p) || !/\.(mp3|m4a)$/i.test(fn)) continue;
+          const d = disk.parseDay(e.day) || new Date((await fh.getFile()).lastModified);
+          await store.put('recs', { id: 'f-' + await hashStr(p), merged: /master/i.test(fn) ? 'master' : 'selection', fromFolder: true, parts: [], fileName: fn, dayKey: isoDay(d), source: 'merged', started: +d, ended: +d, duration_s: 0, status: 'merged', blobs: { full: 'disk:' + p }, disk: p }); added++; }
+        continue;
+      }
+      if (known.has(e.path)) continue;
+      const F = e.files, has = n => !!F[n], txt = async n => F[n] ? (await F[n].getFile()).text() : null, at = n => 'disk:' + e.path + '/' + n;
+      let meta = {}; try { meta = JSON.parse(await txt('meta.json') || '{}'); } catch { /* no meta */ }
+      if (meta.id && ids.has(meta.id)) continue;
+      const b = {};
+      if (has('review-full.mp3')) b.full = at('review-full.mp3');
+      if (has('review-trimmed.mp3')) b.trim = at('review-trimmed.mp3');
+      if (has('original.ogg')) b.ogg = at('original.ogg');
+      const orig = ['original.flac', 'original.webm', 'original.m4a', 'original.wav', 'original.mp3'].find(has) || (!b.ogg && Object.keys(F).find(n => /\.(mp3|m4a|ogg|opus|webm|wav|flac)$/i.test(n) && !n.startsWith('review-')));
+      if (orig) b.file = at(orig);
+      if (!Object.keys(b).length) continue;
+      const m = e.name.match(/(\d{1,2})-(\d{2})-(\d{2})\s+(\S+)/), day = disk.parseDay(e.day);
+      let started = meta.started ? Date.parse(meta.started) : NaN;
+      if (isNaN(started) && day && m) { day.setHours(+m[1], +m[2], +m[3]); started = +day; }
+      if (isNaN(started)) started = (await Object.values(F)[0].getFile()).lastModified;
+      let map = null; try { map = JSON.parse(await txt('speech-map.json') || 'null'); } catch { /* none */ }
+      const speech = Array.isArray(map) ? map.reduce((a, x) => a + (+x[2] || 0), 0) : null;
+      const r = { id: meta.id || 'f-' + await hashStr(e.path), source: meta.source || m?.[4] || 'folder', device: meta.device?.name || undefined, started, duration_s: meta.duration_s || 0,
+        speech_s: speech, map, blobs: b, disk: e.path, diskName: e.name, diskDay: e.day, fromFolder: true, hasTranscript: has('transcript.json'), hasMom: has('mom.md'), call: /call/.test(meta.source || m?.[4] || ''),
+        status: has('transcript.json') ? 'transcribed' : b.full ? (speech != null && speech < 0.5 ? 'no speech' : 'ready') : 'saved' };
+      await store.put('recs', r); ids.add(r.id); added++;
+      if (r.status === 'saved') prepare(r).catch(() => {});
+    }
+    say(added ? `Found ${added} recording${added === 1 ? '' : 's'} in your folder.` : ''); if (added) list();
+  } catch (e) { say('Could not read the recordings folder: ' + e.message); }
+  finally { scanning = false; }
+}
 async function dirLabel() { const n = await disk.folderName(), ok = !!(await disk.folder(false));
-  $('#dirName').textContent = n ? `${ok ? 'Saving to' : 'Click to allow'}: ${n}\\recordings` : 'Not chosen: recordings stay only in this browser';
+  $('#dirName').textContent = n ? `${ok ? 'Saving to' : 'Tap anywhere to allow'}: ${n}\\recordings` : 'Not chosen: recordings stay only in this browser';
+  $('#appMode').innerHTML = matchMedia('(display-mode: standalone)').matches ? 'Installed app: the folder permission is remembered.'
+    : 'Browser tab: after a refresh, one tap on the page allows the folder again.' + (instEvt ? ' Install the app (⤓ at the top) to skip that.' : '');
   $('#dirBtn').textContent = n && ok ? '📁 Change folder' : '📁 Choose recordings folder';
   $('#banner').textContent ||= n ? '' : 'Choose your recordings folder (📁 in the Pendant card), for example your Suprasuta-Omi-Recording-Project folder on D:. Recordings are then saved there as files.'; }
 $('#dirBtn').onclick = async () => {
   if (!disk.supported()) return showOv('result', 'This browser cannot save to a folder. Use Chrome or Edge.');
   try { if (await disk.folderName() && await disk.folder(true)) { if (!confirm('Use a different folder?')) { await saveAll(); return dirLabel(); } await disk.forget(); }
     await disk.folder(true); } catch { return; }
-  $('#banner').textContent = ''; await saveAll(); dirLabel();
+  $('#banner').textContent = ''; await afterFolder(); dirLabel();
 };
 async function saveAll() { // copy every recording that is still only in the browser into the folder
   const rs = (await store.all('recs')).filter(r => !r.disk && !r.merged); if (!rs.length) return;
   showOv('save', 'Saving recordings to your folder', `${rs.length} recording(s)`, 0);
   let i = 0;
-  for (const r of rs) { const b = k => r.blobs[k] ? store.get('blobs', r.blobs[k]) : null;
+  for (const r of rs) { const b = k => r.blobs[k] ? getB(r.blobs[k]) : null;
     await toDisk(r, { 'original.omiraw': await b('raw'), 'original.ogg': await b('ogg'), 'original.webm': await b('orig'), [r.name || 'original-file']: await b('file'), 'review-full.mp3': await b('full'), 'review-trimmed.mp3': await b('trim'),
       'transcript.json': r.transcript ? new Blob([JSON.stringify({ id: r.id, segments: r.transcript }, null, 1)]) : null, 'mom.md': r.momMd ? new Blob([r.momMd]) : null });
     showOv('save', 'Saving recordings to your folder', `${++i} of ${rs.length}`, Math.round(i * 100 / rs.length)); }
@@ -346,12 +482,12 @@ function pick(id, on) { on ? sel.add(id) : sel.delete(id); $('#selN').textConten
 $('#mergeBtn').onclick = async () => { try { await makeMerged([...sel]); sel.clear(); pick('', false); list(); } catch (e) { closeOv(); showOv('result', 'Could not merge: ' + e.message); } };
 function mergedRow(m) {
   const d = document.createElement('div'); d.className = 'rec lit merged';
-  d.innerHTML = `<div class="rrow"><input type="checkbox" class="sel" ${sel.has(m.id) ? 'checked' : ''} title="Select to add more recordings to it"><div style="flex:1"><b>${m.merged === 'master' ? '🎧 Day master' : `⧉ Merged ${new Date(m.started).toTimeString().slice(0, 5)} to ${new Date(m.ended).toTimeString().slice(0, 5)}`}</b> · ${m.parts.length} recordings<br><span class="mute">${hms(m.duration_s)} · MP3${m.disk ? ' · 📁' : ''}</span></div>
+  d.innerHTML = `<div class="rrow"><input type="checkbox" class="sel" ${sel.has(m.id) ? 'checked' : ''} title="Select to add more recordings to it"><div style="flex:1"><b>${m.merged === 'master' ? '🎧 Day master' : `⧉ Merged ${new Date(m.started).toTimeString().slice(0, 5)} to ${new Date(m.ended).toTimeString().slice(0, 5)}`}</b> · ${m.fromFolder ? 'from your folder' : m.parts.length + ' recordings'}<br><span class="mute">${m.duration_s ? hms(m.duration_s) + ' · ' : ''}${esc((m.fileName || '').split('.').pop().toUpperCase())}${m.disk ? ' · 📁' : ''}</span></div>
     <span class="ract"><button class="mini pb" data-k="m:${m.id}">${pIcon('m:' + m.id)}</button><button class="mini" title="Download">⬇</button><button class="mini danger" title="Delete">🗑</button></span></div>`;
   const [pb, dlb, del] = d.querySelectorAll('button'), cb = d.querySelector('.sel');
   cb.onclick = () => pick(m.id, cb.checked);
   pb.onclick = async () => { const k = 'm:' + m.id; if (pKey === k) return player.paused ? player.play() : player.pause(); pKey = k; player.src = await url(m.blobs.full); player.play(); };
-  dlb.onclick = async () => dl(await store.get('blobs', m.blobs.full), m.fileName);
+  dlb.onclick = async () => dl(await getB(m.blobs.full), m.fileName);
   del.onclick = async () => { if (!confirm('Delete this merged copy from this browser? The recordings themselves stay.')) return; await store.removeRecording(m); sel.delete(m.id); pick('', false); list(); };
   return d;
 }
@@ -365,7 +501,7 @@ async function makeMerged(ids, day = null) {
   if (!day && parts.length < 2) throw new Error('Choose at least two recordings (or a merged file and more recordings).');
   const out = new Mp3Stream(), gap = new Float32Array(Math.round(0.8 * SR));
   for (let i = 0; i < parts.length; i++) { showOv('merge', day ? 'Making the day master copy' : 'Merging the selected recordings', `${i + 1} of ${parts.length} · silence removed, oldest first`, Math.round(i * 100 / parts.length));
-    out.add(await decodeFile(await store.get('blobs', parts[i].blobs.trim))); if (i < parts.length - 1) out.add(gap); }
+    out.add(await decodeFile(await getB(parts[i].blobs.trim))); if (i < parts.length - 1) out.add(gap); }
   const blob = out.close(), a = new Date(parts[0].started), b = new Date(parts.at(-1).started), hm = d => `${pad2(d.getHours())}-${pad2(d.getMinutes())}`;
   const fileName = day ? `${disk.dayName(a)} master.mp3` : `${disk.dayName(a)} ${hm(a)} to ${hm(b)} (${parts.length} recordings).mp3`, dayKey = isoDay(a);
   const old = all.find(r => r.merged && r.dayKey === dayKey && r.fileName === fileName), id = old?.id || 'm-' + Math.random().toString(16).slice(2, 12);
@@ -381,6 +517,7 @@ async function autoMasters() { // earlier days: make the day master, or re-make 
   const all = await store.all('recs'), today = isoDay(new Date()), days = {};
   for (const r of all) if (!r.merged && r.blobs?.trim && (r.speech_s ?? 0) >= 0.5) (days[isoDay(new Date(r.started))] ||= []).push(r.id);
   for (const [d, ids] of Object.entries(days)) { if (d >= today) continue;
+    if (ids.every(i => all.find(r => r.id === i)?.fromFolder)) continue; // days found in the folder keep their own master
     const m = all.find(r => r.merged === 'master' && r.dayKey === d);
     if (!m || m.parts.length !== ids.length || ids.some(i => !m.parts.includes(i))) { try { await makeMerged(null, d); closeOv(); } catch { closeOv(); } } }
 }
@@ -457,4 +594,31 @@ $('#callMin').value = localStorage.callMinS ?? 15; $('#callMin').onchange = e =>
 $('#ownerName').value = localStorage.ownerName || ''; $('#ownerName').onchange = e => localStorage.ownerName = e.target.value.trim();
 window.addEventListener('beforeunload', e => { if (call) { e.preventDefault(); e.returnValue = ''; } });
 
-applyCollapse(); status(); loadCfg(); store.persist(); recoverPending().then(list).then(autoMasters); dirLabel(); setInterval(autoMasters, 3600000);
+/* ---------- install as an app (remembers the folder permission) ---------- */
+let instEvt = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); instEvt = e; $('#instBtn').style.display = ''; dirLabel(); });
+$('#instBtn').onclick = async () => { if (!instEvt) return; instEvt.prompt(); await instEvt.userChoice.catch(() => {}); instEvt = null; $('#instBtn').style.display = 'none'; dirLabel(); };
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('/sw.js').catch(() => {});
+
+/* ---------- new session: forget the pendant, folder and settings (files in the folder are never touched) ---------- */
+$('#newSess').onclick = async () => { const only = (await store.all('recs')).filter(r => !r.disk).length;
+  $('#nsOnlyN').textContent = only; $('#nsOnlyRow').style.display = only ? '' : 'none'; $('#nsOnly').checked = false; $('#nsDlg').classList.add('show'); };
+$('#nsClose').onclick = () => $('#nsDlg').classList.remove('show');
+$('#nsGo').onclick = async () => {
+  const c = id => $('#' + id).checked;
+  if (c('nsOnly') && !confirm('Recordings that are only in this browser will be deleted for good. Continue?')) return;
+  if (!confirm('Start a new session now? Files in your recordings folder are not touched.')) return;
+  showOv('ns', 'Starting a new session');
+  if (call) stopCall(); if (live) await finishLive('new session');
+  if (c('nsPendant')) { userDisc = true; lastDev = null; await dev?.forget();
+    try { for (const d of await navigator.bluetooth?.getDevices?.() || []) await d.forget?.(); } catch { /* not supported */ } localStorage.removeItem('pendantName'); }
+  for (const r of await store.all('recs')) if (r.disk ? c('nsSaved') : c('nsOnly')) await store.removeRecording(r);
+  if (c('nsFolder')) await disk.forget();
+  if (c('nsKeys')) for (const p of [...Object.keys(PROVIDERS), 'groq']) await saveKey(p, null).catch(() => {});
+  if (c('nsSettings')) { localStorage.clear(); await store.setting('ai', null); }
+  location.reload();
+};
+
+applyCollapse(); status(); loadCfg(); lockUI(); store.persist(); recoverPending().then(list).then(autoMasters); dirLabel(); setInterval(autoMasters, 3600000);
+(async () => { const st = await disk.state(); if (st === 'granted') { await saveAll(); scanFolder(); } else if (st === 'prompt') folderNeedsTap();
+  for (const r of await store.all('recs')) if (!r.merged && ['saved', 'waiting to process', 'processing'].includes(r.status) && !r.blobs?.full) prepare(r).catch(() => {}); })();

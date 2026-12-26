@@ -1,13 +1,20 @@
 // Decoding (WebCodecs), silence removal, MP3 (lamejs) and WAV helpers. Everything runs in the browser.
 export const SR = 16000;
+export const PAUSED = 'paused because the screen locked';
 
 export async function decodeOpus(packets) {
   if (!('AudioDecoder' in window)) throw new Error('This browser cannot decode Opus (use Chrome or Edge).');
   const chunks = []; let ts = 0;
-  const dec = new AudioDecoder({ output: d => { const a = new Float32Array(d.numberOfFrames); d.copyTo(a, { planeIndex: 0, format: 'f32-planar' }); chunks.push(a); d.close(); }, error: e => { throw e; } });
+  if (document.hidden) throw new Error(PAUSED);
+  let fail = null;
+  const dec = new AudioDecoder({ output: d => { const a = new Float32Array(d.numberOfFrames); d.copyTo(a, { planeIndex: 0, format: 'f32-planar' }); chunks.push(a); d.close(); }, error: e => { fail = e; } });
   dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 });
-  for (const p of packets) { dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: ts, data: p })); ts += 20000; }
-  await dec.flush(); dec.close();
+  for (const p of packets) { if (fail) break; dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: ts, data: p })); ts += 20000; }
+  // A phone takes the decoder away when the screen locks; flush() then never finishes. Stop and try again later.
+  await new Promise((res, rej) => { let t = null; const stop = e => { clearInterval(t); try { dec.close(); } catch { /* closed */ } rej(e); };
+    if (fail) return stop(fail);
+    dec.flush().then(() => { clearInterval(t); try { dec.close(); } catch { /* closed */ } res(); }, e => stop(document.hidden ? new Error(PAUSED) : e));
+    t = setInterval(() => { if (fail) stop(fail); else if (document.hidden) stop(new Error(PAUSED)); }, 400); });
   const all = new Float32Array(chunks.reduce((a, c) => a + c.length, 0)); let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
   const out = new Float32Array(Math.floor(all.length / 3)); // 48 kHz -> 16 kHz (average of 3)
   for (let i = 0; i < out.length; i++) out[i] = (all[3 * i] + all[3 * i + 1] + all[3 * i + 2]) / 3;

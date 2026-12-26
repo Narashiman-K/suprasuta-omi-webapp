@@ -66,20 +66,21 @@ const cmdAdvance = seq => { const b = new DataView(new ArrayBuffer(9)); b.setUin
 
 export class OmiDevice extends EventTarget {
   static supported() { return !!(navigator.bluetooth && navigator.bluetooth.requestDevice); }
-  async pick() {
-    this.dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'Omi' }, { services: [UUID.omi] }],
+  async pick(name = null) { // name: show only this pendant in the chooser (one tap after a refresh)
+    this.dev = await navigator.bluetooth.requestDevice({ filters: name ? [{ name }] : [{ namePrefix: 'Omi' }, { services: [UUID.omi] }],
       optionalServices: [UUID.omi, UUID.storage, UUID.battery, UUID.info] });
     return this.connect();
   }
-  async reuse() { // reconnect to a pendant chosen before, without the chooser (where the browser allows it)
-    if (!navigator.bluetooth.getDevices) return false;
+  static canRemember() { return !!navigator.bluetooth?.getDevices; }
+  async reuse(name = null) { // reconnect to a pendant chosen before, without the chooser (where the browser allows it)
+    if (!navigator.bluetooth?.getDevices) return false;
     const list = await navigator.bluetooth.getDevices();
-    this.dev = list.find(d => (d.name || '').startsWith('Omi'));
+    this.dev = (name && list.find(d => d.name === name)) || list.find(d => (d.name || '').startsWith('Omi'));
     if (!this.dev) return false;
     await this.connect(); return true;
   }
-  async connect() {
-    this.dev.addEventListener('gattserverdisconnected', () => this.dispatchEvent(new Event('disconnected')));
+  async connect() { // also used to reconnect after the screen locked: same pendant, no chooser
+    if (this._lis !== this.dev) { this._lis = this.dev; this.dev.addEventListener('gattserverdisconnected', () => this.dispatchEvent(new Event('disconnected'))); }
     this.gatt = await this.dev.gatt.connect();
     const omi = await this.gatt.getPrimaryService(UUID.omi);
     this.codec = (await (await omi.getCharacteristic(UUID.codec)).readValue()).getUint8(0);
@@ -100,6 +101,7 @@ export class OmiDevice extends EventTarget {
   }
   async stopLive() { if (this._onAudio) { this.audio.removeEventListener('characteristicvaluechanged', this._onAudio); await this.audio.stopNotifications().catch(() => {}); } }
   disconnect() { this.dev?.gatt?.disconnect(); }
+  async forget() { try { this.disconnect(); await this.dev?.forget?.(); } catch { /* not supported */ } }
 
   /** Offline storage (firmware 3.0.20+). onRecord(rec, frames, key) for each new block; returns a summary.
    *  The pendant is freed only if every block arrived intact and `commit()` (saving) succeeded. */
